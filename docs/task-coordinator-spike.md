@@ -22,7 +22,15 @@ The model can also use `TaskManage` to start, list, inspect, send follow-ups to,
 and cancel its own background tasks, subject to normal tool permissions. These
 model-launched workers are restricted to read-only tools in the current
 workspace, cannot launch nested workers or MCP servers, and retain the session's
-deny and ask rules. The user can inspect them through `/tasks`. The model's
+deny and ask rules. For `start`, the optional `model` argument selects a
+configured model profile
+(for example, `{"action":"start","model":"glm","prompt":"Review the current diff"}`).
+The tool schema lists configured profile names; exact configured model IDs also
+resolve when unambiguous. Omit `model` to inherit the current conversation model.
+Selection uses the same profile/provider resolution as the managed-task CLI,
+retains the worker's read-only limits, and never switches the parent model.
+Existing tasks keep their pinned binding; `model` is rejected on other actions.
+The user can inspect them through `/tasks`. The model's
 task ownership is limited to the current conversation and is cleared on session
 switch or resume; durable tasks remain available to the user. Model-launched
 tasks are unavailable when permission-check hooks are configured.

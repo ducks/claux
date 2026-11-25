@@ -15,6 +15,7 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
   counts, and before/after compaction reports
 - **Model selection** — search configured models by provider, profile, or model when starting a TUI session; `/model <profile>` safely switches providers while preserving the chat
 - **Sub-agents** — Agent tool spawns scoped sub-conversations. Sub-agents inherit the parent session's permission mode, so a sub-agent can't act with more authority than you granted the session. Because sub-agents run non-interactively, any tool the mode would prompt for is denied rather than auto-run (Plan denies all writes; Bypass allows all)
+- **Background reviews with another model** — ask “review this with GLM” to let `TaskManage` start a durable, read-only worker using a configured model profile. The main conversation keeps its model; workers remain workspace-scoped with no Bash, writes, nested agents, or MCP. Omit the tool's `model` argument to inherit the parent model.
 - **Auto-compact** — triggers when conversation gets large
 - **Task-preserving compaction** - summarizes older history into an objective,
   constraints, decisions, progress, and remaining work while retaining recent

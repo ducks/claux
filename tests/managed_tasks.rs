@@ -43,6 +43,15 @@ fn structured_handoff_holds_queued_inputs_until_explicit_resume() {
 
 #[test]
 fn model_can_start_a_restricted_background_worker() {
+    run_model_worker(false);
+}
+
+#[test]
+fn model_can_delegate_to_a_different_provider_profile() {
+    run_model_worker(true);
+}
+
+fn run_model_worker(select_reviewer: bool) {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -66,9 +75,11 @@ fn model_can_start_a_restricted_background_worker() {
                 .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut length = 0;
+            let mut headers = String::new();
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
+                headers.push_str(&line);
                 if line == "\r\n" {
                     break;
                 }
@@ -78,7 +89,8 @@ fn model_can_start_a_restricted_background_worker() {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            let request: Value = serde_json::from_slice(&body).unwrap();
+            let mut request: Value = serde_json::from_slice(&body).unwrap();
+            request["fixture_headers"] = json!(headers);
             let worker = request.to_string().contains("Managed task report contract");
             let followup = request["messages"]
                 .as_array()
@@ -95,7 +107,7 @@ fn model_can_start_a_restricted_background_worker() {
             } else if followup {
                 json!({"choices":[{"index":0,"delta":{"content":"Worker started."},"finish_reason":"stop"}]})
             } else {
-                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-task","type":"function","function":{"name":"TaskManage","arguments":"{\"action\":\"start\",\"prompt\":\"Inspect the project\"}"}}]},"finish_reason":"tool_calls"}]})
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-task","type":"function","function":{"name":"TaskManage","arguments":if select_reviewer {json!({"action":"start","prompt":"Inspect the project","model":"glm"}).to_string()} else {json!({"action":"start","prompt":"Inspect the project"}).to_string()}}}]},"finish_reason":"tool_calls"}]})
             };
             requests_tx.send((worker, request)).unwrap();
             let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
@@ -108,10 +120,19 @@ fn model_can_start_a_restricted_background_worker() {
         &config,
         format!(
             r#"default_model = "test"
+default_profile = "test"
 [providers.fixture]
 type = "openai"
 base_url = "http://127.0.0.1:{port}/v1"
 api_key_env = "CLAUX_TEST_KEY"
+[providers.reviewer]
+type = "openai"
+base_url = "http://127.0.0.1:{port}/review/v1"
+api_key_env = "CLAUX_REVIEW_KEY"
+[model_profiles.glm]
+provider = "reviewer"
+model = "review-model"
+context_window = 32000
 [model_profiles.test]
 provider = "fixture"
 model = "fixture-model"
@@ -126,6 +147,7 @@ context_window = 32000
         .env("XDG_DATA_HOME", home.path().join("data"))
         .env("XDG_CONFIG_HOME", home.path().join("config"))
         .env("CLAUX_TEST_KEY", "local-fixture-key")
+        .env("CLAUX_REVIEW_KEY", "review-fixture-key")
         .args([
             "--config",
             config.to_str().unwrap(),
@@ -145,6 +167,42 @@ context_window = 32000
         .map(|_| requests_rx.recv_timeout(Duration::from_secs(15)).unwrap())
         .collect();
     let worker = &requests.iter().find(|(worker, _)| *worker).unwrap().1;
+    for (is_worker, request) in &requests {
+        let selected = *is_worker && select_reviewer;
+        assert_eq!(
+            request["model"],
+            if selected {
+                "review-model"
+            } else {
+                "fixture-model"
+            }
+        );
+        let headers = request["fixture_headers"].as_str().unwrap().to_lowercase();
+        assert!(headers.starts_with(if selected {
+            "post /review/v1/chat/completions "
+        } else {
+            "post /v1/chat/completions "
+        }));
+        assert!(headers.contains(if selected {
+            "bearer review-fixture-key"
+        } else {
+            "bearer local-fixture-key"
+        }));
+    }
+    let tasks = home.path().join("data/claux/tasks");
+    let task = fs::read_dir(tasks)
+        .unwrap()
+        .map(|e| e.unwrap().path().join("task.json"))
+        .find(|p| p.exists())
+        .unwrap();
+    let text = fs::read_to_string(task).unwrap();
+    assert!(!text.contains("local-fixture-key") && !text.contains("review-fixture-key"));
+    let task: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        task["binding"]["profile"],
+        if select_reviewer { "glm" } else { "test" }
+    );
+    assert_eq!(task["options"].as_array().unwrap().last().unwrap(), "plan");
     let names: Vec<_> = worker["tools"]
         .as_array()
         .unwrap()
