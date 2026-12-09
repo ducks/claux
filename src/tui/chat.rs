@@ -88,6 +88,7 @@ pub struct ChatApp {
     pub mode: Mode,
     pub stream_buffer: String,
     pub status: String,
+    pub update_notice: Option<String>,
     pub permission_prompt: Option<String>,
     pub permission_details: Option<Vec<String>>,
     pub permission_always_label: Option<String>,
@@ -145,6 +146,7 @@ impl ChatApp {
             mode: Mode::Input,
             stream_buffer: String::new(),
             status: String::new(),
+            update_notice: None,
             permission_prompt: None,
             permission_details: None,
             permission_always_label: None,
@@ -704,6 +706,9 @@ async fn run_session(
         crate::diagnostics::phase(crate::diagnostics::Phase::Chat);
         let jobs = engine.jobs();
         app.refresh_jobs(&jobs);
+        let update_notice = crate::updates::notice();
+        needs_redraw |= app.update_notice != update_notice;
+        app.update_notice = update_notice;
         needs_redraw |= app.refresh_tasks();
         needs_redraw |= !app.jobs.is_empty();
         if shutdown.is_cancelled() {
@@ -1330,6 +1335,7 @@ async fn drive_streaming<B: ratatui::backend::Backend>(
                     }
                 }
                 _ = tick.tick() => {
+                    app.update_notice = crate::updates::notice();
                     app.refresh_jobs(&jobs);
                     app.refresh_tasks();
                     let event = keys.poll_event()?;

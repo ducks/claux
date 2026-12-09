@@ -72,7 +72,7 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(if app.update_notice.is_some() { 2 } else { 1 }),
             Constraint::Min(1),
             Constraint::Length(input_height),
             Constraint::Length(1),
@@ -80,7 +80,7 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
         .split(f.area());
 
     // Header
-    let header = Paragraph::new(Line::from(vec![
+    let mut header_lines = vec![Line::from(vec![
         Span::styled(
             " claux ",
             Style::default()
@@ -91,8 +91,14 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
             format!("v{}", app.version),
             Style::default().fg(app.theme.dim),
         ),
-    ]));
-    f.render_widget(header, chunks[0]);
+    ])];
+    if let Some(notice) = &app.update_notice {
+        header_lines.push(Line::styled(
+            format!(" {notice}"),
+            Style::default().fg(app.theme.warning),
+        ));
+    }
+    f.render_widget(Paragraph::new(header_lines), chunks[0]);
 
     // Messages area
     let msg_area = chunks[1];
@@ -895,6 +901,20 @@ mod perf_probe {
         app.set_tool_status_at(0, ToolStatus::Running);
         let running = history_lines(&app);
         assert_eq!(running[0].spans[0].content, "⟳ ");
+    }
+
+    #[test]
+    fn update_notice_keeps_chat_and_save_warning_visible() {
+        let mut app = ChatApp::new("test-model", Theme::dark());
+        app.update_notice = Some("Update available: v20991209.0.0 · run claux update".into());
+        app.save_error = Some("disk full".into());
+        app.add_message("user", "my conversation");
+        let buffer = tuishot::render_to_buffer(100, 30, |f| draw_chat(f, &mut app));
+        let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("run claux update"));
+        assert!(text.contains("UNSAVED"));
+        assert!(text.contains("my conversation"));
+        assert_eq!(app.messages.len(), 1);
     }
 
     fn large_history_app() -> ChatApp {

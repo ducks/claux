@@ -272,6 +272,9 @@ pub struct PermissionRulesConfig {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Global-only release notifications and explicit self-update source.
+    #[serde(default)]
+    pub updates: crate::updates::UpdateConfig,
     /// Invocation-only state; never serialized into configuration or sessions.
     #[serde(skip)]
     pub config_source: Option<PathBuf>,
@@ -568,6 +571,7 @@ impl Default for Config {
             models: Vec::new(),
             providers: HashMap::new(),
             voice: crate::voice::VoiceConfig::default(),
+            updates: crate::updates::UpdateConfig::default(),
             model_profiles: HashMap::new(),
             default_profile: None,
             api_key: None,
@@ -1083,6 +1087,24 @@ fn apply_project_overrides(config: &mut Config, project: &toml::Value, trusted: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_settings_remain_global_even_for_trusted_projects() {
+        let mut config: super::Config =
+            toml::from_str("[updates]\nenabled = false\ncheck_interval_hours = 12").unwrap();
+        let project = toml::from_str(
+            "[updates]\nenabled = true\nrepository = 'other/repo'\ncheck_interval_hours = 1",
+        )
+        .unwrap();
+        for trusted in [false, true] {
+            super::apply_project_overrides(&mut config, &project, trusted);
+            assert!(!config.updates.enabled);
+            assert_eq!(config.updates.repository, "ducks/claux");
+            assert_eq!(config.updates.check_interval_hours, 12);
+        }
+        let restored: super::Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert!(!restored.updates.enabled);
+    }
+
     #[test]
     fn generated_mcp_directory_defaults_and_trusted_overrides() {
         let legacy: Config = toml::from_str("").unwrap();

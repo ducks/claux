@@ -80,6 +80,7 @@ pub async fn run(
     // Double-press guard: a single Ctrl+C warns instead of killing the app.
     // Registering the tokio handler also disables the default SIGINT kill.
     let mut ctrl_c = crate::utils::CtrlCArm::default();
+    let mut shown_update = None;
 
     loop {
         // Read user input
@@ -92,6 +93,13 @@ pub async fn run(
             tokio::select! {
                 line = stdin_rx.recv() => break line,
                 _ = job_tick.tick() => {
+                    let update = crate::updates::notice();
+                    if update.is_some() && update != shown_update {
+                        println!("\n{}", update.as_deref().unwrap());
+                        shown_update = update;
+                        print!("\x1b[1;34m>\x1b[0m ");
+                        stdout().flush()?;
+                    }
                     for job in jobs.completions() {
                         println!("\nBackground {} {} after {}s. /jobs {} to inspect.", job.id, job.status.label(), job.elapsed.as_secs(), job.id);
                         print!("\x1b[1;34m>\x1b[0m ");

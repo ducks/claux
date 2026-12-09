@@ -59,6 +59,7 @@ pub struct HomeScreen {
     model_cursor: usize,
     model_searching: bool,
     notice: Option<String>,
+    update_notice: Option<String>,
     /// Empty projects created by the user (no sessions yet)
     empty_projects: Vec<String>,
 }
@@ -79,6 +80,7 @@ impl HomeScreen {
             model_cursor: 0,
             model_searching: false,
             notice: None,
+            update_notice: None,
             empty_projects: Vec::new(),
         };
         let _ = screen.reload();
@@ -217,6 +219,7 @@ impl HomeScreen {
             if shutdown.is_cancelled() {
                 return Ok(Action::Quit);
             }
+            self.update_notice = crate::updates::notice();
             terminal.draw(|f| self.draw(f))?;
 
             if crate::terminal_input::poll(std::time::Duration::from_millis(50))? {
@@ -455,8 +458,8 @@ impl HomeScreen {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Header
-                Constraint::Min(1),    // Tree view
+                Constraint::Length(if self.update_notice.is_some() { 4 } else { 3 }), // Header
+                Constraint::Min(1),                                                   // Tree view
                 Constraint::Length(3), // Input / help
                 Constraint::Length(1), // Status
             ])
@@ -474,7 +477,7 @@ impl HomeScreen {
             .filter(|i| matches!(i, TreeItem::Project { .. }))
             .count();
 
-        let header = Paragraph::new(Line::from(vec![
+        let mut header_lines = vec![Line::from(vec![
             Span::styled(
                 " claux ",
                 Style::default()
@@ -485,8 +488,14 @@ impl HomeScreen {
                 format!("  {project_count} projects, {session_count} sessions"),
                 Style::default().fg(self.theme.dim),
             ),
-        ]))
-        .block(
+        ])];
+        if let Some(notice) = &self.update_notice {
+            header_lines.push(Line::styled(
+                format!(" {notice}"),
+                Style::default().fg(self.theme.warning),
+            ));
+        }
+        let header = Paragraph::new(header_lines).block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(self.theme.border)),
@@ -1039,6 +1048,17 @@ mod tuishot_shots {
             });
             buf.clone_from(&rendered);
         }
+    }
+
+    #[test]
+    fn home_update_notice_preserves_session_list() {
+        let (db, _keepalive) = seeded_db();
+        let mut screen = HomeScreen::new(db, Theme::dark(), models());
+        screen.update_notice = Some("Update available: v20991209.0.0 · run claux update".into());
+        let buffer = tuishot::render_to_buffer(100, 30, |f| screen.draw(f));
+        let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("run claux update"));
+        assert!(text.contains("2 projects"));
     }
 
     #[test]
