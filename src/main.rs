@@ -39,6 +39,7 @@ mod theme;
 mod tokenizer_fingerprint;
 mod tools;
 mod tui;
+mod updates;
 mod usage;
 mod utils;
 mod voice;
@@ -100,6 +101,10 @@ async fn run() -> Result<std::process::ExitCode> {
 
     if let Some(command) = &args.command {
         match command {
+            cli::CliCommand::Update { check } => {
+                updates::run(&args.load_config()?.updates, *check).await?;
+                return Ok(ExitCode::SUCCESS);
+            }
             cli::CliCommand::Task { command } => {
                 managed::handle(&args, command).await?;
                 return Ok(ExitCode::SUCCESS);
@@ -456,6 +461,8 @@ async fn run() -> Result<std::process::ExitCode> {
             }
         }
     }
+
+    let _update_check = updates::start(&config.updates);
 
     // Run session-start hooks
     plugin::PluginRegistry::execute_side_effects(

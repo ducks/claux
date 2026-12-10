@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "claux")]
+#[command(name = "claux", version)]
 #[command(about = "claux — an open, hackable terminal AI coding assistant in Rust")]
 pub struct Cli {
     /// Alternate configuration file (also CLAUX_CONFIG)
@@ -159,6 +159,12 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 pub enum CliCommand {
+    /// Install the latest stable release after verifying its checksum
+    Update {
+        /// Check for a newer release without installing it
+        #[arg(long)]
+        check: bool,
+    },
     /// Experimental local background agent tasks
     Task {
         #[command(subcommand)]
@@ -638,5 +644,18 @@ mod tests {
                 },
             }) if model == "anthropic/claude-sonnet-5"
         ));
+    }
+    #[test]
+    fn parses_explicit_update_and_check_only() {
+        for (args, expected) in [
+            (vec!["claux", "update"], false),
+            (vec!["claux", "update", "--check"], true),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.command, Some(CliCommand::Update { check }) if check == expected));
+        }
+        let error = Cli::try_parse_from(["claux", "--version"]).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")));
     }
 }

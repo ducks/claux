@@ -1,6 +1,6 @@
 [package]
 name = "claux"
-version = "20261113.0.0"
+version = "20261209.0.0"
 edition = "2021"
 description = "Terminal AI coding assistant with tool execution"
 license = "MIT"
@@ -30,6 +30,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
 sha2 = "0.10"
+self-replace = "1.5.1"
 toml = "0.8"
 toml_edit = "0.22"
 url = "2.5"

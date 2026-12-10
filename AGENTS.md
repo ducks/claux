@@ -101,8 +101,28 @@
 ## Releases
 
 - Versions are date-based and may have multiple same-day patch releases.
-- `make release` performs the version branch, merge commit, tag, push, and
-  crates.io publication. It is externally mutating and must only run after the
-  user explicitly requests a release.
-- A pushed `v*` tag triggers cross-platform release binaries through GitHub
-  Actions. Verify `make lint` and review the pending version before releasing.
+- **Use `make release` to publish a release. Do not reproduce its steps with
+  manual version edits, tags, pushes, or `cargo publish`.** It performs the
+  version branch, version commit, merge commit, tag, push, and crates.io
+  publication. Run it only after the user explicitly authorizes publishing.
+- Preflight:
+  1. Fetch `origin` and tags; reconcile any newer remote commits. Preserve
+     unrelated worktrees and uncommitted changes.
+  2. Commit the intended feature changes on their branch, then merge them into
+     `main` with `git merge --no-ff`. Release from a clean `main` worktree.
+  3. Run `make lint` on the intended release contents. Resolve failures before
+     publishing; do not bypass checks.
+  4. Run `make help` to inspect the next date-based version and confirm it is
+     unused. Use `make release VERSION=YYYYMMDD.0.N` only when an explicit
+     version is needed. Preserve any required build environment variables.
+- Publish with `make release`. A pushed `v*` tag triggers GitHub Actions to
+  publish Linux, macOS, and Windows binaries, per-asset SHA-256 checksums, and
+  the combined `SHA256SUMS` file. This is separate from crates.io publication.
+- Verify crates.io publication, remote `main` and tag, CI, and the release
+  workflow/assets. Report the version, release link, and any pending or failed
+  jobs accurately; a successful push is not a completed binary release.
+- If `make release` fails partway through, inspect which steps completed before
+  retrying. Do not blindly rerun it, overwrite published tags, or create another
+  version just to recover. Resume only the missing steps, explain the recovery,
+  and keep already-published versions immutable.
+- Documentation-only follow-ups do not require another package release.
