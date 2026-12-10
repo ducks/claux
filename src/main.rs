@@ -14,6 +14,8 @@ mod diagnostics;
 #[cfg(test)]
 mod evals;
 mod image_input;
+#[cfg(test)]
+mod large_context_tests;
 mod lifecycle;
 mod logging;
 mod managed;
@@ -306,6 +308,9 @@ async fn run() -> Result<std::process::ExitCode> {
         }
         if let Some((messages, archive)) = history {
             engine.set_messages(messages);
+            engine
+                .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
+                .await?;
             engine.set_archive(archive);
         }
 
@@ -522,6 +527,9 @@ async fn run() -> Result<std::process::ExitCode> {
     let mut engine = build_engine(&config, &resolved_model, plugin_registry.clone()).await?;
     if let Some(messages) = resumed_messages {
         engine.set_messages(messages);
+        engine
+            .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
+            .await?;
         if let Some(id) = resumed_id.as_ref() {
             engine.set_archive(session::load_archive(&std::path::PathBuf::from(format!(
                 "sqlite://{id}"
@@ -624,20 +632,22 @@ fn build_provider(resolved: &config::ResolvedModel) -> Result<Box<dyn api::Provi
                         .with_openrouter_compat(
                             binding.protocol == config::OpenAIProtocol::OpenRouter,
                         )
+                        .with_timeouts(binding.timeouts)
                         .with_prompt_caching(binding.prompt_caching)
                         .with_reasoning_content_replay(binding.replay_reasoning_content)
                         .with_eof_without_finish_reason(binding.allow_eof_without_finish_reason),
                     ))
                 }
-                config::OpenAIProtocol::Responses => {
-                    Ok(Box::new(api::OpenAIResponsesProvider::new(
+                config::OpenAIProtocol::Responses => Ok(Box::new(
+                    api::OpenAIResponsesProvider::new(
                         base_url,
                         &api_key,
                         &binding.model,
                         &binding.provider_name,
                         binding.reasoning_effort.as_deref(),
-                    )))
-                }
+                    )
+                    .with_timeouts(binding.timeouts),
+                )),
             }
         }
         config::ProviderKind::Anthropic => {
@@ -653,12 +663,15 @@ fn build_provider(resolved: &config::ResolvedModel) -> Result<Box<dyn api::Provi
                 );
             }
             let key = config::AnthropicApiKey::new(api_key);
-            Ok(Box::new(match binding.base_url.as_deref() {
-                Some(base_url) => {
-                    api::AnthropicProvider::with_base_url(key, &binding.model, base_url)
-                }
-                None => api::AnthropicProvider::new(key, &binding.model),
-            }))
+            Ok(Box::new(
+                (match binding.base_url.as_deref() {
+                    Some(base_url) => {
+                        api::AnthropicProvider::with_base_url(key, &binding.model, base_url)
+                    }
+                    None => api::AnthropicProvider::new(key, &binding.model),
+                })
+                .with_timeouts(binding.timeouts),
+            ))
         }
     }
 }

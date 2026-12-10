@@ -26,6 +26,20 @@ pub type SteeringQueue = Arc<Mutex<VecDeque<String>>>;
 
 const MAX_PARALLEL_TOOLS: usize = 8;
 
+struct TokenEstimates {
+    start: usize,
+    prefix: Vec<usize>,
+}
+
+impl Default for TokenEstimates {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            prefix: vec![0],
+        }
+    }
+}
+
 /// The query engine: conversation loop that sends messages, streams responses,
 /// dispatches tools, and continues until the assistant stops.
 pub struct Engine {
@@ -33,8 +47,11 @@ pub struct Engine {
     tools: ToolRegistry,
     permissions: PermissionChecker,
     messages: Vec<Message>,
+    // Cumulative estimates for an append-only prefix; reset whenever history is replaced.
+    token_prefix: Mutex<TokenEstimates>,
     archive: Vec<crate::session::ArchivedMessage>,
     system_prompt: String,
+    system_prompt_tokens: usize,
     model: String,
     model_binding: Option<ModelBinding>,
     max_tokens: u32,
@@ -357,8 +374,10 @@ impl Engine {
             tools,
             permissions,
             messages: Vec::new(),
+            token_prefix: Mutex::new(TokenEstimates::default()),
             archive: Vec::new(),
             system_prompt: String::new(),
+            system_prompt_tokens: 0,
             model: model.to_string(),
             model_binding: None,
             max_tokens: 16384,
@@ -401,8 +420,10 @@ impl Engine {
             tools,
             permissions: PermissionChecker::new(mode),
             messages: vec![],
+            token_prefix: Mutex::new(TokenEstimates::default()),
             archive: Vec::new(),
             system_prompt: String::new(),
+            system_prompt_tokens: 0,
             model: "test".to_string(),
             model_binding: None,
             max_tokens: 1000,
@@ -649,6 +670,7 @@ impl Engine {
     }
 
     pub fn set_system_prompt(&mut self, prompt: String) {
+        self.system_prompt_tokens = compact::count_tokens(&prompt);
         self.system_prompt = prompt;
     }
 
@@ -752,6 +774,7 @@ impl Engine {
 
     #[cfg(test)]
     pub fn messages_mut(&mut self) -> &mut Vec<Message> {
+        *self.token_prefix.get_mut().expect("token cache poisoned") = TokenEstimates::default();
         &mut self.messages
     }
 
@@ -770,6 +793,7 @@ impl Engine {
             .map(crate::session::ArchivedMessage::new)
             .collect();
         self.messages = messages;
+        *self.token_prefix.get_mut().expect("token cache poisoned") = TokenEstimates::default();
         self.tool_trace.clear();
         self.model_trace.clear();
         self.trace_started_at = None;
@@ -837,16 +861,87 @@ impl Engine {
     /// describe a conversation that no longer exists.
     fn estimated_context_tokens(&self) -> usize {
         let Some(baseline) = &self.last_request_usage else {
-            return compact::estimate_tokens(&self.messages) + self.context_overhead();
+            return self.estimated_message_tokens(0) + self.context_overhead();
         };
 
         // The baseline covers the request as sent, so it is only valid if the
         // messages it was measured against are still a prefix of history.
         if baseline.message_count > self.messages.len() {
-            return compact::estimate_tokens(&self.messages) + self.context_overhead();
+            return self.estimated_message_tokens(0) + self.context_overhead();
         }
 
-        baseline.prompt_tokens + compact::estimate_tokens(&self.messages[baseline.message_count..])
+        baseline.prompt_tokens + self.estimated_message_tokens(baseline.message_count)
+    }
+
+    /// Tokenize each immutable message once, even before provider usage arrives
+    /// or when an endpoint omits usage. Reads of the status are then O(1).
+    fn estimated_message_tokens(&self, start: usize) -> usize {
+        let mut cache = self.token_prefix.lock().expect("token cache poisoned");
+        let end = cache.start + cache.prefix.len() - 1;
+        if start < cache.start || start > end || cache.prefix.len() == 1 {
+            cache.start = start;
+            cache.prefix = vec![0];
+        }
+        for message in &self.messages[cache.start + cache.prefix.len() - 1..] {
+            let next = cache.prefix.last().copied().unwrap_or(0)
+                + compact::estimate_tokens(std::slice::from_ref(message));
+            cache.prefix.push(next);
+        }
+        cache.prefix[self.messages.len() - cache.start] - cache.prefix[start - cache.start]
+    }
+
+    /// Prepare uncached history on a blocking worker before status/budget reads.
+    /// A dropped caller cancels tokenization at the next bounded BPE slice.
+    pub async fn prepare_context_estimate(
+        &mut self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        anyhow::ensure!(!cancel.is_cancelled(), "Context estimation cancelled");
+        let start = self
+            .last_request_usage
+            .as_ref()
+            .filter(|baseline| baseline.message_count <= self.messages.len())
+            .map_or(0, |baseline| baseline.message_count);
+        let end = {
+            let cache = self.token_prefix.lock().expect("token cache poisoned");
+            if start < cache.start || start > cache.start + cache.prefix.len() - 1 {
+                start
+            } else {
+                cache.start + cache.prefix.len() - 1
+            }
+        };
+        if end == self.messages.len() {
+            return Ok(());
+        }
+        let messages = self.messages[end..].to_vec();
+        let worker_cancel = cancel.child_token();
+        let guard = worker_cancel.clone().drop_guard();
+        let worker = tokio::task::spawn_blocking(move || {
+            messages
+                .iter()
+                .map(|message| {
+                    compact::estimate_tokens_with_cancel(
+                        std::slice::from_ref(message),
+                        &worker_cancel,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()
+        });
+        let estimates = tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("Context estimation cancelled"),
+            result = worker => result??,
+        };
+        drop(guard);
+        let mut cache = self.token_prefix.lock().expect("token cache poisoned");
+        if start < cache.start || start > cache.start + cache.prefix.len() - 1 {
+            cache.start = start;
+            cache.prefix = vec![0];
+        }
+        for estimate in estimates {
+            let next = cache.prefix.last().copied().unwrap_or(0) + estimate;
+            cache.prefix.push(next);
+        }
+        Ok(())
     }
 
     fn context_overhead(&self) -> usize {
@@ -855,7 +950,7 @@ impl Engine {
         } else {
             self.fixed_context_overhead
         };
-        compact::count_tokens(&self.system_prompt) + tools
+        self.system_prompt_tokens + tools
     }
 
     fn estimate_tool_overhead(tools: &ToolRegistry) -> usize {
@@ -939,6 +1034,7 @@ impl Engine {
         continuation: Continuation,
         extra_tokens: usize,
     ) -> Result<Option<String>> {
+        self.prepare_context_estimate(cancel).await?;
         // Disabled if threshold is 0.0
         if self.auto_compact_threshold <= 0.0 {
             return Ok(None);
@@ -991,6 +1087,7 @@ impl Engine {
             return Ok("Nothing to compact.".to_string());
         }
 
+        self.prepare_context_estimate(cancel).await?;
         let before_context = self.estimated_context_tokens();
         self.summarize_conversation(self.messages.clone(), before_context, cancel, continuation)
             .await
@@ -1213,6 +1310,7 @@ impl Engine {
     /// cursor). Failed summaries preserve history; the next request resends it.
     fn commit_compacted_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
+        *self.token_prefix.get_mut().expect("token cache poisoned") = TokenEstimates::default();
         self.provider.reset_session();
         // The baseline describes a conversation that no longer exists. Keeping
         // it would have the next check add the post-compaction messages to the
@@ -4044,6 +4142,8 @@ mod tests {
             permissions,
             messages: vec![],
             system_prompt: String::new(),
+            system_prompt_tokens: 0,
+            token_prefix: Mutex::new(TokenEstimates::default()),
             archive: Vec::new(),
             fixed_context_overhead: 0,
             model: "test".to_string(),
@@ -4135,6 +4235,8 @@ mod tests {
             permissions,
             messages: vec![],
             system_prompt: String::new(),
+            system_prompt_tokens: 0,
+            token_prefix: Mutex::new(TokenEstimates::default()),
             archive: Vec::new(),
             fixed_context_overhead: 0,
             model: "test".to_string(),
@@ -5759,6 +5861,8 @@ mod tests {
             permissions,
             messages: vec![],
             system_prompt: String::new(),
+            system_prompt_tokens: 0,
+            token_prefix: Mutex::new(TokenEstimates::default()),
             archive: Vec::new(),
             fixed_context_overhead: 0,
             model: "test".to_string(),
@@ -5842,6 +5946,8 @@ mod tests {
             permissions,
             messages: vec![],
             system_prompt: String::new(),
+            system_prompt_tokens: 0,
+            token_prefix: Mutex::new(TokenEstimates::default()),
             archive: Vec::new(),
             fixed_context_overhead: 0,
             model: "test".to_string(),
@@ -6098,5 +6204,169 @@ mod tests {
         assert!(text.contains("tool_finished"));
         assert!(!text.contains("private-prompt"));
         assert!(!text.contains("private-written-content"));
+    }
+    #[test]
+    fn token_estimates_follow_appends_replacements_and_provider_baselines() {
+        let mut engine = Engine::for_tests(
+            Box::new(MockProvider),
+            SteeringQueue::default(),
+            PermissionMode::Bypass,
+        );
+        engine.set_messages(vec![Message::user(&"old task ".repeat(100))]);
+        let initial = engine.estimated_context_tokens();
+        assert_eq!(engine.estimated_context_tokens(), initial);
+        assert_eq!(engine.token_prefix.lock().unwrap().prefix.len(), 2);
+        engine.append_message(Message::user("new correction"));
+        assert_eq!(
+            engine.estimated_context_tokens(),
+            compact::estimate_tokens(engine.messages()) + engine.context_overhead()
+        );
+        engine.record_request_usage(&usage(100_000, 200_000), 2);
+        assert_eq!(engine.estimated_context_tokens(), 300_000);
+        engine.append_message(Message::user("more evidence"));
+        assert_eq!(
+            engine.estimated_context_tokens(),
+            300_000 + compact::estimate_tokens(&engine.messages()[2..])
+        );
+        engine.commit_compacted_messages(vec![Message::user("current objective")]);
+        assert_eq!(
+            engine.estimated_context_tokens(),
+            compact::estimate_tokens(engine.messages()) + engine.context_overhead()
+        );
+        engine.set_messages(vec![Message::user("different session")]);
+        assert_eq!(
+            engine.estimated_context_tokens(),
+            compact::estimate_tokens(engine.messages()) + engine.context_overhead()
+        );
+    }
+
+    #[tokio::test]
+    async fn large_window_budget_reserves_output_before_compacting() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::for_tests(
+            Box::new(RecordingSummaryProvider {
+                resets: Arc::new(AtomicUsize::new(0)),
+                requests: requests.clone(),
+                summary: "Preserve the corrected task.".into(),
+            }),
+            SteeringQueue::default(),
+            PermissionMode::Bypass,
+        );
+        engine.set_model_metadata(crate::model::ModelMetadata {
+            context_window: 4_194_304,
+            pricing: None,
+        });
+        engine.set_auto_compact_threshold(0.95);
+        engine.set_max_tokens(16_384);
+        engine.set_messages(vec![Message::user(&"keep the actual task ".repeat(1000))]);
+        engine.record_request_usage(&usage(3_000_000, 0), 1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        assert!(engine
+            .maybe_auto_compact_with_cancel(&cancel, Continuation::AwaitUserTurn)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(engine.context_usage().context_window, 4_194_304);
+        // The input fits below 95%, but its reserved output pushes it over.
+        let threshold = engine.context_usage().compact_threshold_tokens;
+        engine.record_request_usage(&usage((threshold - 1) as u32, 0), 1);
+        assert!(requests.lock().unwrap().is_empty());
+        assert!(engine
+            .maybe_auto_compact_with_cancel(&cancel, Continuation::AwaitUserTurn)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "offline scale measurement; run explicitly with --nocapture"]
+    fn large_context_scale_measurement() {
+        use std::time::Instant;
+        let text = "service api depends on dns and tls; preserve the later operator correction.\n"
+            .repeat(64);
+        let unit_tokens = compact::count_tokens(&text);
+        for target in [128_000_usize, 1_000_000, 4_000_000] {
+            let messages = (0..target.div_ceil(unit_tokens))
+                .map(|_| Message::user(&text))
+                .collect::<Vec<_>>();
+            let mut engine = Engine::for_tests(
+                Box::new(MockProvider),
+                SteeringQueue::default(),
+                PermissionMode::Bypass,
+            );
+            let start = Instant::now();
+            engine.set_messages(messages);
+            let set_ms = start.elapsed().as_millis();
+            let start = Instant::now();
+            let estimate = engine.estimated_context_tokens();
+            let estimate_ms = start.elapsed().as_millis();
+            let start = Instant::now();
+            for _ in 0..100 {
+                assert_eq!(engine.estimated_context_tokens(), estimate);
+            }
+            let cached_us = start.elapsed().as_micros() / 100;
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::db::Db::open(&dir.path().join("scale.db")).unwrap();
+            db.create_session("scale", "fixture", None, None).unwrap();
+            let start = Instant::now();
+            db.save_conversation("scale", engine.messages(), None, engine.archive())
+                .unwrap();
+            let save_ms = start.elapsed().as_millis();
+            let start = Instant::now();
+            db.save_conversation("scale", engine.messages(), None, engine.archive())
+                .unwrap();
+            let resave_ms = start.elapsed().as_millis();
+            let start = Instant::now();
+            let restored = db.get_messages("scale").unwrap();
+            let resume_ms = start.elapsed().as_millis();
+            assert_eq!(
+                serde_json::to_value(restored).unwrap(),
+                serde_json::to_value(engine.messages()).unwrap()
+            );
+            let start = Instant::now();
+            let payload = crate::api::openai_compat::OpenAICompatProvider::new(
+                "http://localhost",
+                "",
+                "fixture",
+                "fixture",
+                None,
+            )
+            .request_body(engine.messages(), "system", &[], 16384);
+            let encoded = serde_json::to_vec(&payload).unwrap();
+            let serialize_ms = start.elapsed().as_millis();
+            assert!(estimate >= target);
+            println!("tokens={estimate} bytes={} set_ms={set_ms} estimate_ms={estimate_ms} cached_us={cached_us} save_ms={save_ms} resave_ms={resave_ms} resume_ms={resume_ms} serialize_ms={serialize_ms}", encoded.len());
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn context_preparation_can_be_cancelled_without_changing_history() {
+        let mut engine = Engine::for_tests(
+            Box::new(MockProvider),
+            SteeringQueue::default(),
+            PermissionMode::Bypass,
+        );
+        engine.set_messages(vec![Message::user(
+            &"large context with evidence ".repeat(100_000),
+        )]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let trigger = cancel.clone();
+        let interrupter = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            trigger.cancel();
+        });
+        assert!(engine.prepare_context_estimate(&cancel).await.is_err());
+        interrupter.await.unwrap();
+        assert_eq!(engine.messages().len(), 1);
+        assert_eq!(engine.token_prefix.lock().unwrap().prefix, vec![0]);
+        engine.set_messages(vec![Message::user("later correction")]);
+        engine
+            .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.estimated_context_tokens(),
+            compact::estimate_tokens(engine.messages()) + engine.context_overhead()
+        );
     }
 }

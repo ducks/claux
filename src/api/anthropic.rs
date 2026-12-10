@@ -16,9 +16,15 @@ pub struct AnthropicProvider {
     model: String,
     api_url: String,
     http: reqwest::Client,
+    timeouts: super::RequestTimeouts,
 }
 
 impl AnthropicProvider {
+    pub fn with_timeouts(mut self, timeouts: super::RequestTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
     pub fn new(api_key: AnthropicApiKey, model: &str) -> Self {
         Self::with_base_url(
             api_key,
@@ -35,6 +41,7 @@ impl AnthropicProvider {
             model: model.to_string(),
             api_url: format!("{}/messages", base_url.trim_end_matches('/')),
             http: reqwest::Client::new(),
+            timeouts: Default::default(),
         }
     }
 }
@@ -119,7 +126,7 @@ impl Provider for AnthropicProvider {
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(super::error::cancelled_error()),
             result = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
+                self.timeouts.headers(),
                 request.json(&body).send(),
             ) => match result {
                 Err(_) => return Err(super::error::headers_timeout_error("anthropic", &self.model)),
@@ -142,8 +149,10 @@ impl Provider for AnthropicProvider {
         let reader_cancel = stream_cancel.clone();
         let error_tx = tx.clone();
         let model = self.model.clone();
+        let idle = self.timeouts.stream_idle();
         tokio::spawn(async move {
-            if let Err(e) = stream::read_sse_stream(response, tx, reader_cancel, &model).await {
+            if let Err(e) = stream::read_sse_stream(response, tx, reader_cancel, &model, idle).await
+            {
                 // Classify before wrapping: the prefix is for display, and
                 // must not erase what the failure was.
                 let failure = super::error::classify_reader_error(&e).prefixed("SSE stream error");

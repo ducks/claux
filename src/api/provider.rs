@@ -6,6 +6,46 @@ use tokio_util::sync::CancellationToken;
 use super::stream::ApiEvent;
 use super::types::{Message, ToolDefinition};
 
+/// Per-provider bounds for upload/prefill and silence between stream chunks.
+/// Kept in credential-free session bindings; old configs retain the old limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestTimeouts {
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub headers_seconds: u64,
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub stream_idle_seconds: u64,
+}
+
+fn bounded_seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let seconds = <u64 as serde::Deserialize>::deserialize(d)?;
+    if !(1..=3600).contains(&seconds) {
+        return Err(serde::de::Error::custom(
+            "timeout must be between 1 and 3600 seconds",
+        ));
+    }
+    Ok(seconds)
+}
+
+impl Default for RequestTimeouts {
+    fn default() -> Self {
+        Self {
+            headers_seconds: 60,
+            stream_idle_seconds: 120,
+        }
+    }
+}
+
+impl RequestTimeouts {
+    pub fn headers(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.headers_seconds)
+    }
+
+    pub fn stream_idle(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_idle_seconds)
+    }
+}
+
 /// An owned provider response stream.
 ///
 /// Dropping the stream cancels the underlying HTTP body reader so callers

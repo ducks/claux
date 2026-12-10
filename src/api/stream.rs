@@ -85,12 +85,6 @@ impl Utf8LineDecoder {
 /// Bound silence between transport chunks, including SSE heartbeat comments.
 pub(super) async fn next_with_idle_timeout<T>(
     next: impl std::future::Future<Output = T>,
-) -> Result<T> {
-    read_with_idle_timeout(next, std::time::Duration::from_secs(120)).await
-}
-
-async fn read_with_idle_timeout<T>(
-    next: impl std::future::Future<Output = T>,
     idle: std::time::Duration,
 ) -> Result<T> {
     tokio::time::timeout(idle, next).await.map_err(|_| {
@@ -108,7 +102,7 @@ mod idle_tests {
 
     #[tokio::test(start_paused = true)]
     async fn silent_stream_fails_with_an_actionable_error() {
-        let error = next_with_idle_timeout(std::future::pending::<()>())
+        let error = next_with_idle_timeout(std::future::pending::<()>(), Duration::from_secs(120))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("no data for 120 seconds"));
@@ -122,13 +116,18 @@ mod idle_tests {
     #[tokio::test(start_paused = true)]
     async fn each_chunk_gets_a_fresh_idle_deadline() {
         for _ in 0..3 {
-            next_with_idle_timeout(tokio::time::sleep(Duration::from_secs(60)))
-                .await
-                .unwrap();
-        }
-        assert!(next_with_idle_timeout(std::future::pending::<()>())
+            next_with_idle_timeout(
+                tokio::time::sleep(Duration::from_secs(60)),
+                Duration::from_secs(120),
+            )
             .await
-            .is_err());
+            .unwrap();
+        }
+        assert!(
+            next_with_idle_timeout(std::future::pending::<()>(), Duration::from_secs(120))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -138,7 +137,7 @@ mod idle_tests {
         cancel.cancel();
         tokio::select! {
             _ = cancel.cancelled() => {},
-            _ = next_with_idle_timeout(std::future::pending::<()>()) => panic!("cancellation lost"),
+            _ = next_with_idle_timeout(std::future::pending::<()>(), Duration::from_secs(120)) => panic!("cancellation lost"),
         }
         assert_eq!(started.elapsed(), Duration::ZERO);
     }
@@ -150,6 +149,7 @@ pub async fn read_sse_stream(
     tx: mpsc::Sender<ApiEvent>,
     cancel: CancellationToken,
     model: &str,
+    idle: std::time::Duration,
 ) -> Result<()> {
     use futures_util::StreamExt as _;
 
@@ -169,7 +169,7 @@ pub async fn read_sse_stream(
     loop {
         let chunk_result = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            chunk = next_with_idle_timeout(stream.next()) => chunk?,
+            chunk = next_with_idle_timeout(stream.next(), idle) => chunk?,
         };
         let Some(chunk_result) = chunk_result else {
             break;
@@ -390,9 +390,15 @@ mod tests {
         .await;
         let (tx, mut rx) = mpsc::channel(10);
 
-        let error = read_sse_stream(response, tx, CancellationToken::new(), "claude-test")
-            .await
-            .unwrap_err();
+        let error = read_sse_stream(
+            response,
+            tx,
+            CancellationToken::new(),
+            "claude-test",
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error.to_string().contains("before message_stop"));
         assert!(matches!(rx.recv().await, Some(ApiEvent::Text(text)) if text == "partial"));
@@ -404,9 +410,15 @@ mod tests {
         let response = crate::test_support::sse_response("data: {not json}\n\n").await;
         let (tx, mut rx) = mpsc::channel(10);
 
-        let error = read_sse_stream(response, tx, CancellationToken::new(), "claude-test")
-            .await
-            .unwrap_err();
+        let error = read_sse_stream(
+            response,
+            tx,
+            CancellationToken::new(),
+            "claude-test",
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error.to_string().contains("invalid JSON"));
         assert!(rx.recv().await.is_none());
@@ -425,9 +437,15 @@ mod tests {
         .await;
         let (tx, mut rx) = mpsc::channel(10);
 
-        let error = read_sse_stream(response, tx, CancellationToken::new(), "claude-test")
-            .await
-            .unwrap_err();
+        let error = read_sse_stream(
+            response,
+            tx,
+            CancellationToken::new(),
+            "claude-test",
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap_err();
 
         assert!(error.to_string().contains("invalid arguments"));
         assert!(rx.recv().await.is_none());
@@ -445,9 +463,15 @@ mod tests {
         .await;
         let (tx, mut rx) = mpsc::channel(10);
 
-        read_sse_stream(response, tx, CancellationToken::new(), "claude-test")
-            .await
-            .unwrap();
+        read_sse_stream(
+            response,
+            tx,
+            CancellationToken::new(),
+            "claude-test",
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(
             rx.recv().await,
@@ -469,9 +493,15 @@ mod tests {
         .await;
         let (tx, mut rx) = mpsc::channel(10);
 
-        read_sse_stream(response, tx, CancellationToken::new(), "claude-test")
-            .await
-            .unwrap();
+        read_sse_stream(
+            response,
+            tx,
+            CancellationToken::new(),
+            "claude-test",
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
 
         assert!(
             matches!(rx.recv().await, Some(ApiEvent::Usage(usage)) if usage.output_tokens == 128)
@@ -495,9 +525,15 @@ mod tests {
         .await;
         let (tx, mut rx) = mpsc::channel(10);
 
-        read_sse_stream(response, tx, CancellationToken::new(), "claude-test")
-            .await
-            .unwrap();
+        read_sse_stream(
+            response,
+            tx,
+            CancellationToken::new(),
+            "claude-test",
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
 
         assert!(
             matches!(rx.recv().await, Some(ApiEvent::Usage(usage)) if usage.output_tokens == 7)

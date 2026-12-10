@@ -205,6 +205,14 @@ or set reasoning effort. Leave it off for endpoints that do not accept this
 field; OpenRouter retains its existing reasoning replay format by default.
 Legacy configurations can use `openai_replay_reasoning_content = true`.
 
+## Large context windows
+
+Named model profiles can override `context_window`. Provider-specific
+`timeouts.headers_seconds` and `timeouts.stream_idle_seconds` allow longer
+prefill without removing cancellation or finite network bounds. See the
+[large-context guide](docs/large-context.md) for configuration, offline scale
+checks, and current storage/rendering costs.
+
 ## Auth
 
 OpenRouter users can authorize Claux without manually copying an API key:

@@ -165,6 +165,11 @@ pub async fn run(
                             .await?;
                             resumed_engine.set_system_prompt(system_prompt);
                             resumed_engine.set_messages(messages);
+                            resumed_engine
+                                .prepare_context_estimate(
+                                    &tokio_util::sync::CancellationToken::new(),
+                                )
+                                .await?;
                             resumed_engine.set_archive(session::load_archive(&path)?);
                             engine.jobs().shutdown().await;
                             engine = resumed_engine;
@@ -210,6 +215,11 @@ pub async fn run(
                                 .await?;
                                 next_engine.set_system_prompt(system_prompt);
                                 next_engine.set_messages(messages);
+                                next_engine
+                                    .prepare_context_estimate(
+                                        &tokio_util::sync::CancellationToken::new(),
+                                    )
+                                    .await?;
                                 next_engine.set_archive(engine.archive().to_vec());
                                 Ok::<_, anyhow::Error>(next_engine)
                             }
