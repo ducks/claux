@@ -1,0 +1,19 @@
+# Merge into your global Claux config; this file contains no credentials.
+# Keep the default 80% compaction threshold for initial experiments.
+# These are transport bounds, not the overall task deadline.
+[providers.vercel-long-context]
+type = "openai"
+name = "vercel"
+base_url = "https://ai-gateway.vercel.sh/v1"
+protocol = "chat_completions"
+api_key_env = "AI_GATEWAY_API_KEY"
+
+[providers.vercel-long-context.timeouts]
+headers_seconds = 300
+stream_idle_seconds = 300
+
+[model_profiles.subq-savant]
+provider = "vercel-long-context"
+model = "subquadratic/subq-savant-1.4"
+display_name = "SubQ Savant (large context trial)"
+context_window = 4_194_304

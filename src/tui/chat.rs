@@ -83,7 +83,7 @@ pub struct ChatApp {
     /// Slash-command completion. Holds only the selection and any Esc
     /// dismissal; the candidate list is derived from `input` each frame.
     pub completion: super::completion::CompletionState,
-    pub scroll: u16,
+    pub scroll: usize,
     pub manual_scroll: bool,
     pub mode: Mode,
     pub stream_buffer: String,
@@ -94,7 +94,7 @@ pub struct ChatApp {
     pub should_exit: bool,
     pub should_go_home: bool,
     pub model: String,
-    pub total_lines: u16,
+    pub total_lines: usize,
     pub thinking: bool,
     pub theme: Theme,
     /// Text being typed while a turn runs, before Enter queues it as a
@@ -655,6 +655,9 @@ async fn run_session(
     let (existing_messages, recovered) = db.get_messages_with_recovery(session_id)?;
     let existing_messages = crate::session::repair_history(existing_messages);
     engine.set_messages(existing_messages.clone());
+    engine
+        .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
+        .await?;
     engine.set_archive(db.get_archive(session_id)?);
 
     let mut app = ChatApp::new(engine.model(), theme);

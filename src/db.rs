@@ -784,6 +784,7 @@ mod tests {
 
     fn binding(model: &str) -> ModelBinding {
         ModelBinding {
+            timeouts: Default::default(),
             profile: "router-model".to_string(),
             display_name: "Router Model".to_string(),
             provider: "openrouter".to_string(),

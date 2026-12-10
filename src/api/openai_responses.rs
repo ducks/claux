@@ -54,10 +54,16 @@ pub struct OpenAIResponsesProvider {
     provider_name: String,
     reasoning_effort: Option<String>,
     http: reqwest::Client,
+    timeouts: super::RequestTimeouts,
     cursor: Arc<Mutex<ResponseCursor>>,
 }
 
 impl OpenAIResponsesProvider {
+    pub fn with_timeouts(mut self, timeouts: super::RequestTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
     pub fn new(
         base_url: &str,
         api_key: &str,
@@ -72,6 +78,7 @@ impl OpenAIResponsesProvider {
             provider_name: name.to_string(),
             reasoning_effort: reasoning_effort.map(str::to_string),
             http: reqwest::Client::new(),
+            timeouts: Default::default(),
             cursor: Arc::new(Mutex::new(ResponseCursor::default())),
         }
     }
@@ -159,7 +166,7 @@ impl Provider for OpenAIResponsesProvider {
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(super::error::cancelled_error()),
             result = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
+                self.timeouts.headers(),
                 request.json(&body).send(),
             ) => match result {
                 Err(_) => return Err(super::error::headers_timeout_error(&self.provider_name, &self.model)),
@@ -184,6 +191,7 @@ impl Provider for OpenAIResponsesProvider {
         let cursor = self.cursor.clone();
         let provider_name = self.provider_name.clone();
         let model = self.model.clone();
+        let idle = self.timeouts.stream_idle();
         tokio::spawn(async move {
             if let Err(error) = read_responses_sse(
                 response,
@@ -193,6 +201,7 @@ impl Provider for OpenAIResponsesProvider {
                 sent_message_count,
                 &provider_name,
                 &model,
+                idle,
             )
             .await
             {
@@ -308,6 +317,7 @@ fn convert_messages(messages: &[Message], continuation: bool) -> Vec<Value> {
     input
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_responses_sse(
     response: reqwest::Response,
     tx: mpsc::Sender<ApiEvent>,
@@ -316,6 +326,7 @@ async fn read_responses_sse(
     sent_message_count: usize,
     provider: &str,
     model: &str,
+    idle: std::time::Duration,
 ) -> Result<()> {
     let mut stream = response.bytes_stream();
     let mut buffer = Vec::new();
@@ -331,7 +342,7 @@ async fn read_responses_sse(
                 clear_cursor(&cursor);
                 return Ok(())
             },
-            chunk = super::stream::next_with_idle_timeout(stream.next()) => match chunk {
+            chunk = super::stream::next_with_idle_timeout(stream.next(), idle) => match chunk {
                 Ok(chunk) => chunk,
                 Err(error) => {
                     clear_cursor(&cursor);
@@ -792,6 +803,7 @@ mod tests {
             3,
             "openai",
             "gpt-5.6-sol",
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -900,6 +912,7 @@ mod tests {
             0,
             "openrouter",
             "deepseek/deepseek-r1",
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -933,6 +946,7 @@ mod tests {
             3,
             "openai",
             "gpt-5.6-sol",
+            std::time::Duration::from_secs(120),
         )
         .await;
 
@@ -961,6 +975,7 @@ mod tests {
             3,
             "openai",
             "gpt-5.6-sol",
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();

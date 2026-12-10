@@ -876,6 +876,9 @@ async fn work(dir: &Path) -> Result<()> {
     engine.set_system_prompt(system_prompt);
     let (_, messages) = session::load_session(&task.session)?;
     engine.set_messages(messages);
+    engine
+        .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
+        .await?;
     engine.set_archive(session::load_archive(&task.session)?);
     engine.set_transcript_checkpoint(dir.join("checkpoint.json"));
     let input = {

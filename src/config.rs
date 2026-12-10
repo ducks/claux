@@ -64,6 +64,8 @@ pub enum ProviderKind {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
+    #[serde(default)]
+    pub timeouts: crate::api::RequestTimeouts,
     #[serde(rename = "type")]
     pub kind: ProviderKind,
     #[serde(default)]
@@ -110,6 +112,8 @@ pub struct ModelProfile {
 /// Credential-free provider/model identity persisted with each session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelBinding {
+    #[serde(default)]
+    pub timeouts: crate::api::RequestTimeouts,
     pub profile: String,
     pub display_name: String,
     pub provider: String,
@@ -747,6 +751,7 @@ impl Config {
         };
         Ok(self.apply_transport_overrides(ResolvedModel {
             binding: ModelBinding {
+                timeouts: provider.timeouts,
                 profile: name.to_string(),
                 display_name: profile
                     .display_name
@@ -806,6 +811,7 @@ impl Config {
             };
         Ok(self.apply_transport_overrides(ResolvedModel {
             binding: ModelBinding {
+                timeouts: Default::default(),
                 profile: format!("legacy:{model}"),
                 display_name: model.to_string(),
                 provider,
@@ -1888,5 +1894,49 @@ name = "ollama"
 
         config.project_trust = Some(ProjectTrust::for_test(PathBuf::from("."), false));
         assert!(!config.is_project_trusted());
+    }
+    #[test]
+    fn large_context_profile_and_timeouts_survive_resume() {
+        let config: Config = toml::from_str(
+            r#"
+            [providers.local]
+            type = "openai"
+            base_url = "http://localhost:11434/v1"
+            [providers.local.timeouts]
+            headers_seconds = 300
+            stream_idle_seconds = 240
+            [model_profiles.large]
+            provider = "local"
+            model = "fixture"
+            context_window = 4194304
+        "#,
+        )
+        .unwrap();
+        let resolved = config.resolve_model("large").unwrap();
+        assert_eq!(resolved.metadata.context_window, 4_194_304);
+        assert_eq!(resolved.context_window_override, Some(4_194_304));
+        let json = serde_json::to_string(&resolved.binding).unwrap();
+        let binding: ModelBinding = serde_json::from_str(&json).unwrap();
+        let restored = config.resolve_binding(&binding).unwrap();
+        assert_eq!(restored.metadata.context_window, 4_194_304);
+        assert_eq!(restored.binding.timeouts.headers_seconds, 300);
+        assert_eq!(restored.binding.timeouts.stream_idle_seconds, 240);
+        let mut legacy = serde_json::to_value(binding).unwrap();
+        legacy.as_object_mut().unwrap().remove("timeouts");
+        let legacy: ModelBinding = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.timeouts, crate::api::RequestTimeouts::default());
+    }
+
+    #[test]
+    fn provider_timeouts_reject_unbounded_or_misspelled_values() {
+        for value in [
+            "headers_seconds = 0",
+            "stream_idle_seconds = 3601",
+            "header_seconds = 300",
+        ] {
+            assert!(toml::from_str::<crate::api::RequestTimeouts>(value).is_err());
+        }
+        let partial: crate::api::RequestTimeouts = toml::from_str("headers_seconds = 300").unwrap();
+        assert_eq!(partial.stream_idle_seconds, 120);
     }
 }

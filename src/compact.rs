@@ -27,30 +27,48 @@ const TOKEN_ESTIMATE_CHUNK_BYTES: usize = 1024;
 /// Estimate tokens using bounded UTF-8 slices. Chunk boundaries can change the
 /// estimate slightly; provider-reported usage remains authoritative.
 pub fn count_tokens(text: &str) -> usize {
+    count_tokens_with_cancel(text, &tokio_util::sync::CancellationToken::new())
+        .expect("uncancelled estimate")
+}
+
+fn count_tokens_with_cancel(
+    text: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<usize> {
     let mut rest = text;
     let mut total = 0;
     while !rest.is_empty() {
+        anyhow::ensure!(!cancel.is_cancelled(), "Context estimation cancelled");
         let chunk = crate::utils::truncate_str(rest, TOKEN_ESTIMATE_CHUNK_BYTES);
         total += TOKENIZER.encode(chunk, &NO_SPECIAL).0.len();
         rest = &rest[chunk.len()..];
     }
-    total
+    Ok(total)
 }
 
 /// Estimate the token count of the conversation using tiktoken.
 pub fn estimate_tokens(messages: &[Message]) -> usize {
+    estimate_tokens_with_cancel(messages, &tokio_util::sync::CancellationToken::new())
+        .expect("uncancelled estimate")
+}
+
+pub fn estimate_tokens_with_cancel(
+    messages: &[Message],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<usize> {
     let mut total = 0;
 
     for msg in messages {
+        anyhow::ensure!(!cancel.is_cancelled(), "Context estimation cancelled");
         match &msg.content {
             MessageContent::Text(text) => {
-                total += count_tokens(text);
+                total += count_tokens_with_cancel(text, cancel)?;
             }
             MessageContent::Blocks(blocks) => {
                 for block in blocks {
                     match block {
                         ContentBlock::Text { text } => {
-                            total += count_tokens(text);
+                            total += count_tokens_with_cancel(text, cancel)?;
                         }
                         // Image token accounting varies by provider and image
                         // dimensions. Reserve a conservative fixed amount
@@ -58,20 +76,21 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
                         ContentBlock::Image { .. } => total += 1_024,
                         ContentBlock::Reasoning { text, details } => {
                             if let Some(text) = text {
-                                total += count_tokens(text);
+                                total += count_tokens_with_cancel(text, cancel)?;
                             }
                             if !details.is_empty() {
-                                total += count_tokens(
+                                total += count_tokens_with_cancel(
                                     &serde_json::Value::Array(details.clone()).to_string(),
-                                );
+                                    cancel,
+                                )?;
                             }
                         }
                         ContentBlock::ToolUse { input, name, .. } => {
-                            total += count_tokens(name);
-                            total += count_tokens(&input.to_string());
+                            total += count_tokens_with_cancel(name, cancel)?;
+                            total += count_tokens_with_cancel(&input.to_string(), cancel)?;
                         }
                         ContentBlock::ToolResult { content, .. } => {
-                            total += count_tokens(content);
+                            total += count_tokens_with_cancel(content, cancel)?;
                         }
                     }
                 }
@@ -79,7 +98,7 @@ pub fn estimate_tokens(messages: &[Message]) -> usize {
         }
     }
 
-    total
+    Ok(total)
 }
 
 /// Truncate a tool output string if it exceeds the maximum.

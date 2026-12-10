@@ -10,8 +10,8 @@ pub use anthropic::AnthropicProvider;
 pub use error::{ApiFailure, ApiFailureKind};
 pub use openai_compat::OpenAICompatProvider;
 pub use openai_responses::OpenAIResponsesProvider;
-pub use provider::Provider;
 #[cfg(test)]
 pub use provider::ProviderStream;
+pub use provider::{Provider, RequestTimeouts};
 pub use stream::ApiEvent;
 pub use types::*;

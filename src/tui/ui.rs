@@ -25,17 +25,17 @@ pub struct HistoryCache {
     pub lines: Vec<Line<'static>>,
     /// Rendered row count of each line at `width`, so the draw path can
     /// select just the visible window without re-wrapping history.
-    pub line_rows: Vec<u16>,
-    pub rows: u16,
+    pub line_rows: Vec<usize>,
+    pub rows: usize,
 }
 
 /// Exact rendered row count for one line word-wrapped at `width`.
 /// WordWrapper wraps logical lines independently, so per-line counts of
 /// separate slices add up exactly.
-fn count_line_rows(line: &Line<'static>, width: u16) -> u16 {
+fn count_line_rows(line: &Line<'static>, width: u16) -> usize {
     Paragraph::new(vec![line.clone()])
         .wrap(Wrap { trim: false })
-        .line_count(width) as u16
+        .line_count(width)
 }
 
 /// Draw the chat screen.
@@ -104,8 +104,8 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
         .as_ref()
         .is_some_and(|c| c.rev == app.messages_rev && c.width == inner_width);
     if !cache_valid {
-        let lines = history_lines(app);
-        let line_rows: Vec<u16> = lines
+        let lines = bound_display_lines(history_lines(app));
+        let line_rows: Vec<usize> = lines
             .iter()
             .map(|l| count_line_rows(l, inner_width))
             .collect();
@@ -146,7 +146,8 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
             Style::default().fg(app.theme.success),
         )));
     }
-    let tail_rows: Vec<u16> = tail_lines
+    let tail_lines = bound_display_lines(tail_lines);
+    let tail_rows: Vec<usize> = tail_lines
         .iter()
         .map(|l| count_line_rows(l, inner_width))
         .collect();
@@ -190,12 +191,12 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
 fn viewport_lines(
     cache: &HistoryCache,
     tail_lines: &[Line<'static>],
-    tail_rows: &[u16],
+    tail_rows: &[usize],
     visible_height: u16,
-    user_scroll: Option<u16>,
-) -> (Vec<Line<'static>>, u16, u16) {
-    let total_rows = cache.rows + tail_rows.iter().sum::<u16>();
-    let max_scroll = total_rows.saturating_sub(visible_height);
+    user_scroll: Option<usize>,
+) -> (Vec<Line<'static>>, u16, usize) {
+    let total_rows = cache.rows + tail_rows.iter().sum::<usize>();
+    let max_scroll = total_rows.saturating_sub(usize::from(visible_height));
     let scroll_offset = if let Some(user_scroll) = user_scroll {
         max_scroll.saturating_sub(user_scroll.min(max_scroll))
     } else {
@@ -203,7 +204,7 @@ fn viewport_lines(
     };
 
     let line_count = cache.lines.len() + tail_lines.len();
-    let rows_at = |i: usize| -> u16 {
+    let rows_at = |i: usize| -> usize {
         if i < cache.line_rows.len() {
             cache.line_rows[i]
         } else {
@@ -213,7 +214,7 @@ fn viewport_lines(
 
     // Skip whole lines that end above the viewport
     let mut first = 0usize;
-    let mut skipped: u16 = 0;
+    let mut skipped: usize = 0;
     while first < line_count && skipped + rows_at(first) <= scroll_offset {
         skipped += rows_at(first);
         first += 1;
@@ -222,8 +223,8 @@ fn viewport_lines(
 
     // Take lines until the viewport is covered
     let mut render_lines: Vec<Line<'static>> = Vec::new();
-    let mut covered: u16 = 0;
-    let needed = local_offset.saturating_add(visible_height);
+    let mut covered: usize = 0;
+    let needed = local_offset.saturating_add(usize::from(visible_height));
     let mut i = first;
     while i < line_count && covered < needed {
         let line = if i < cache.lines.len() {
@@ -236,7 +237,48 @@ fn viewport_lines(
         i += 1;
     }
 
-    (render_lines, local_offset, total_rows)
+    (
+        render_lines,
+        u16::try_from(local_offset).expect("display lines are bounded"),
+        total_rows,
+    )
+}
+
+/// Ratatui scrolls within a logical line using u16. Split only unusually
+/// large display lines so a multi-megabyte paste cannot overflow that offset.
+/// Preserve spans and all text; the model/session contents are untouched.
+fn bound_display_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    const MAX_BYTES: usize = 16_384;
+    let mut out = Vec::new();
+    for line in lines {
+        if line.spans.iter().map(|s| s.content.len()).sum::<usize>() <= MAX_BYTES {
+            out.push(line);
+            continue;
+        }
+        let mut current = Line::default().style(line.style);
+        let mut bytes = 0;
+        for span in line.spans {
+            let mut rest = span.content.as_ref();
+            while !rest.is_empty() {
+                let chunk = crate::utils::truncate_str(rest, MAX_BYTES - bytes);
+                if chunk.is_empty() {
+                    out.push(current);
+                    current = Line::default().style(line.style);
+                    bytes = 0;
+                    continue;
+                }
+                current
+                    .spans
+                    .push(Span::styled(chunk.to_owned(), span.style));
+                bytes += chunk.len();
+                rest = &rest[chunk.len()..];
+            }
+        }
+        if !current.spans.is_empty() {
+            out.push(current);
+        }
+    }
+    out
 }
 
 /// Render `app.messages` into styled lines. Called only on cache misses.
@@ -1039,9 +1081,9 @@ mod perf_probe {
                 let all_lines: Vec<_> = cache.lines.iter().chain(&tail).cloned().collect();
                 let total = Paragraph::new(all_lines.clone())
                     .wrap(Wrap { trim: false })
-                    .line_count(width) as u16;
+                    .line_count(width);
                 for height in [1, 7, 35] {
-                    let max_scroll = total.saturating_sub(height);
+                    let max_scroll = total.saturating_sub(usize::from(height));
                     for scroll in [
                         None,
                         Some(0),
@@ -1049,7 +1091,7 @@ mod perf_probe {
                         Some(8),
                         Some(max_scroll / 2),
                         Some(max_scroll),
-                        Some(u16::MAX),
+                        Some(usize::MAX),
                     ] {
                         let (selected, local_offset, rows) =
                             viewport_lines(&cache, &tail, &tail_rows, height, scroll);
@@ -1061,10 +1103,12 @@ mod perf_probe {
                             .iter()
                             .map(|line| count_line_rows(line, width))
                             .collect();
-                        assert!(local_offset < selected_rows[0]);
+                        assert!(usize::from(local_offset) < selected_rows[0]);
                         assert!(
-                            selected_rows[..selected_rows.len() - 1].iter().sum::<u16>()
-                                < local_offset + height
+                            selected_rows[..selected_rows.len() - 1]
+                                .iter()
+                                .sum::<usize>()
+                                < usize::from(local_offset) + usize::from(height)
                         );
 
                         let area = Rect::new(0, 0, width, height);
@@ -1077,7 +1121,7 @@ mod perf_probe {
                         let offset = max_scroll.saturating_sub(scroll.unwrap_or(0));
                         Paragraph::new(all_lines.clone())
                             .wrap(Wrap { trim: false })
-                            .scroll((offset, 0))
+                            .scroll((u16::try_from(offset).unwrap(), 0))
                             .render(area, &mut expected);
                         assert_eq!(
                             actual, expected,
@@ -1105,5 +1149,69 @@ mod perf_probe {
         }
         let per_draw = start.elapsed() / n;
         println!("per-draw: {per_draw:?} for {} messages", app.messages.len());
+    }
+    #[test]
+    fn viewport_handles_more_than_u16_rows() {
+        let lines = (0..70_000)
+            .map(|i| Line::from(format!("row {i}")))
+            .collect::<Vec<_>>();
+        let cache = HistoryCache {
+            rev: 0,
+            width: 80,
+            line_rows: vec![1; lines.len()],
+            rows: lines.len(),
+            lines,
+        };
+        let (bottom, offset, rows) = viewport_lines(&cache, &[], &[], 5, None);
+        assert_eq!(rows, 70_000);
+        assert_eq!(offset, 0);
+        assert_eq!(bottom[4].to_string(), "row 69999");
+        let (top, _, _) = viewport_lines(&cache, &[], &[], 5, Some(usize::MAX));
+        assert_eq!(top[0].to_string(), "row 0");
+    }
+
+    #[test]
+    fn oversized_unicode_display_lines_preserve_text_and_bound_offsets() {
+        let text = "界 abc ".repeat(30_000);
+        let lines = bound_display_lines(vec![Line::from(Span::styled(
+            text.clone(),
+            Style::default().fg(ratatui::style::Color::Red),
+        ))]);
+        assert_eq!(
+            lines.iter().map(ToString::to_string).collect::<String>(),
+            text
+        );
+        assert!(lines
+            .iter()
+            .all(|line| count_line_rows(line, 1) <= u16::MAX as usize));
+        assert!(lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.style.fg == Some(ratatui::style::Color::Red)));
+    }
+    #[test]
+    #[ignore = "offline scale measurement; run explicitly with --nocapture"]
+    fn large_context_render_measurement() {
+        let text = "service api depends on dns and tls; preserve the later operator correction.\n"
+            .repeat(64);
+        let unit_tokens = crate::compact::count_tokens(&text);
+        for target in [128_000_usize, 1_000_000, 4_000_000] {
+            let mut app = ChatApp::new("fixture", Theme::dark());
+            for _ in 0..target.div_ceil(unit_tokens) {
+                app.add_message("user", &text);
+            }
+            let started = std::time::Instant::now();
+            let _ = tuishot::render_to_buffer(120, 40, |f| draw_chat(f, &mut app));
+            let first_ms = started.elapsed().as_millis();
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                let _ = tuishot::render_to_buffer(120, 40, |f| draw_chat(f, &mut app));
+            }
+            println!(
+                "target_tokens={target} rows={} first_draw_ms={first_ms} cached_draw_us={}",
+                app.total_lines,
+                started.elapsed().as_micros() / 10
+            );
+        }
     }
 }

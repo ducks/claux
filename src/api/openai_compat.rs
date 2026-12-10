@@ -24,9 +24,15 @@ pub struct OpenAICompatProvider {
     replay_reasoning_content: bool,
     allow_eof_without_finish_reason: bool,
     http: reqwest::Client,
+    timeouts: super::RequestTimeouts,
 }
 
 impl OpenAICompatProvider {
+    pub fn with_timeouts(mut self, timeouts: super::RequestTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
     pub fn new(
         base_url: &str,
         api_key: &str,
@@ -47,6 +53,7 @@ impl OpenAICompatProvider {
             replay_reasoning_content: false,
             allow_eof_without_finish_reason: false,
             http: reqwest::Client::new(),
+            timeouts: Default::default(),
         }
     }
 
@@ -217,7 +224,7 @@ impl OpenAICompatProvider {
             .collect()
     }
 
-    fn request_body(
+    pub(crate) fn request_body(
         &self,
         messages: &[Message],
         system: &str,
@@ -316,7 +323,7 @@ impl Provider for OpenAICompatProvider {
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(super::error::cancelled_error()),
             result = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
+                self.timeouts.headers(),
                 request.json(&body).send(),
             ) => match result {
                 Err(_) => return Err(super::error::headers_timeout_error(&self.provider_name, &self.model)),
@@ -341,6 +348,7 @@ impl Provider for OpenAICompatProvider {
         let provider_name = self.provider_name.clone();
         let model = self.model.clone();
         let allow_eof_without_finish_reason = self.allow_eof_without_finish_reason;
+        let idle = self.timeouts.stream_idle();
         tokio::spawn(async move {
             if let Err(e) = read_openai_sse(
                 response,
@@ -349,6 +357,7 @@ impl Provider for OpenAICompatProvider {
                 &provider_name,
                 &model,
                 allow_eof_without_finish_reason,
+                idle,
             )
             .await
             {
@@ -512,6 +521,7 @@ async fn read_openai_sse(
     provider: &str,
     model: &str,
     allow_eof_without_finish_reason: bool,
+    idle: std::time::Duration,
 ) -> Result<()> {
     let mut diagnostics = OpenAIStreamDiagnostics::from_response(&response);
     let result = read_openai_sse_body(
@@ -522,6 +532,7 @@ async fn read_openai_sse(
         model,
         allow_eof_without_finish_reason,
         &mut diagnostics,
+        idle,
     )
     .await;
     result.map_err(|error| {
@@ -602,6 +613,7 @@ impl OpenAIStreamDiagnostics {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_openai_sse_body(
     response: reqwest::Response,
     tx: mpsc::Sender<ApiEvent>,
@@ -610,6 +622,7 @@ async fn read_openai_sse_body(
     model: &str,
     allow_eof_without_finish_reason: bool,
     diagnostics: &mut OpenAIStreamDiagnostics,
+    idle: std::time::Duration,
 ) -> Result<()> {
     use futures_util::StreamExt as _;
 
@@ -631,7 +644,7 @@ async fn read_openai_sse_body(
     loop {
         let chunk_result = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
-            chunk = super::stream::next_with_idle_timeout(stream.next()) => chunk?,
+            chunk = super::stream::next_with_idle_timeout(stream.next(), idle) => chunk?,
         };
         let Some(chunk_result) = chunk_result else {
             break;
@@ -1104,6 +1117,7 @@ mod tests {
             "openai",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap_err();
@@ -1133,6 +1147,7 @@ mod tests {
             "compatible",
             "model",
             true,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1157,6 +1172,7 @@ mod tests {
             "openai",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1183,6 +1199,7 @@ mod tests {
             "openrouter",
             "deepseek/deepseek-v4-flash",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1219,6 +1236,7 @@ mod tests {
             "compatible",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1252,6 +1270,7 @@ mod tests {
             "openrouter",
             "deepseek/deepseek-v4-flash-0731",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1285,6 +1304,7 @@ mod tests {
             "openrouter",
             "google/gemini-3.7-flash",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1363,6 +1383,7 @@ mod tests {
             "openai",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1394,6 +1415,7 @@ mod tests {
             "openai",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap_err();
@@ -1428,6 +1450,7 @@ mod tests {
             "openai",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
@@ -1456,6 +1479,7 @@ mod tests {
             "openai",
             "model",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap_err();
@@ -1479,6 +1503,7 @@ mod tests {
             "openrouter",
             "poolside/laguna",
             false,
+            std::time::Duration::from_secs(120),
         )
         .await
         .unwrap();
