@@ -104,6 +104,7 @@ impl Budget {
             content.push_str("\n[Search incomplete: some entries were skipped due to depth, file size, or read errors. Narrow the path or inspect specific files.]");
         }
         ToolOutput {
+            images: Vec::new(),
             content,
             is_error: self.cancel.is_cancelled(),
             sub_agent: None,

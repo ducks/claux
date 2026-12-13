@@ -140,6 +140,7 @@ impl Tool for ManagedTaskTool {
             _ => bail!("Use start with prompt; list; status/cancel with task_id; or send with task_id and prompt"),
         };
         Ok(ToolOutput {
+            images: Vec::new(),
             content: value.to_string(),
             is_error: false,
             sub_agent: None,

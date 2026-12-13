@@ -199,6 +199,7 @@ impl Tool for AgentTool {
             Ok(response) => {
                 if cancel.is_cancelled() {
                     return Ok(ToolOutput {
+                        images: Vec::new(),
                         sub_agent: report,
                         content: "Sub-agent interrupted by user.".to_string(),
                         is_error: true,
@@ -210,12 +211,14 @@ impl Tool for AgentTool {
                     content.push_str(&format!("\n\n[Agent {cost_summary}]"));
                 }
                 Ok(ToolOutput {
+                    images: Vec::new(),
                     sub_agent: report,
                     content,
                     is_error: false,
                 })
             }
             Err(e) => Ok(ToolOutput {
+                images: Vec::new(),
                 sub_agent: report,
                 content: format!("Agent error: {e}"),
                 is_error: true,
