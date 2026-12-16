@@ -587,6 +587,7 @@ async fn build_engine(
 
     let permission_checker = permission_policy.checker();
     let mut engine = query::Engine::new(provider, tool_registry, permission_checker, model);
+    engine.chat_settings().trusted = config.is_project_trusted();
     engine.set_model_binding(resolved.binding.clone());
     engine.set_plugins(plugins);
     engine.set_auto_compact_threshold(config.auto_compact_threshold);

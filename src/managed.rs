@@ -31,6 +31,9 @@ pub enum TaskCommand {
         /// Pin criteria and Bash checks from a TOML file. Enables structured reports.
         #[arg(long, value_name = "FILE")]
         acceptance: Option<PathBuf>,
+        /// Discover project checks before the worker starts.
+        #[arg(long, conflicts_with = "acceptance")]
+        auto_verify: bool,
         /// Named model profile, resolved and pinned when the task is created
         #[arg(long)]
         model: Option<String>,
@@ -566,6 +569,7 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
     match command {
         TaskCommand::Start {
             acceptance,
+            auto_verify,
             prompt,
             cwd,
             worktree,
@@ -639,6 +643,16 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
             }
             let cli = cli::Cli::try_parse_from(&options)?;
             let config = cli.load_config()?;
+            let acceptance = if *auto_verify {
+                let plan = verification::discover(&cwd);
+                ensure!(
+                    !plan.checks.is_empty(),
+                    "No project checks found. Supply --acceptance FILE."
+                );
+                Some(plan)
+            } else {
+                acceptance
+            };
             let resolved = match model {
                 Some(m) => config.resolve_model(m)?,
                 None => config.default_resolved_model()?,

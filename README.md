@@ -38,7 +38,25 @@ Background jobs retain the same Bash permissions, sandbox, and timeout (two minu
 
 ## Verified coding tasks
 
-Choose a TOML file with checks you trust. Claux pins its contents when you start the task.
+In trusted projects, ordinary TUI and REPL chat discover checks before each
+request. A successful Write, Edit, Bash or Agent call must change the Git
+worktree before automatic checks run. Questions and unchanged worktrees
+leave the previous evidence alone. Use `/verify auto` to opt in elsewhere,
+`/verify off` to disable checks for this chat, and `/verify` to review results.
+Switching sessions or models restores the project default.
+
+Claux looks in the working directory for Makefile targets `check` then `test`.
+Otherwise it detects Cargo, Go modules, pytest projects and package.json test
+scripts (npm, pnpm or Yarn). The model can propose task-specific outcomes for
+review through ProposeCriteria. These cannot set commands or certify success.
+The original Bash rules still apply. A nonzero exit can trigger up to two
+repairs. Chat stops early if a repair leaves the workspace unchanged.
+Review the proposed outcomes even when all commands pass.
+
+Use `claux task start 'Fix the parser' --auto-verify` for discovery in a
+managed task. It requires a supported project and runs checks at review handoff.
+
+To override discovery, choose a TOML file with checks you trust. Claux pins its contents when you start the task.
 
 ```toml
 # acceptance.toml

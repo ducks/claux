@@ -1,5 +1,6 @@
 pub(crate) mod agent;
 mod bash;
+mod criteria;
 mod edit;
 mod glob;
 mod grep;
@@ -100,6 +101,22 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    pub(crate) fn set_criteria(&mut self, enabled: bool) -> Result<bool> {
+        let present = self
+            .tools
+            .iter()
+            .any(|t| t.name() == "ProposeCriteria" && t.mcp_server().is_none());
+        if enabled == present {
+            return Ok(false);
+        }
+        if enabled {
+            self.add_tools(vec![Box::new(criteria::ProposeCriteria)])?;
+        } else {
+            self.tools
+                .retain(|t| t.name() != "ProposeCriteria" || t.mcp_server().is_some());
+        }
+        Ok(true)
+    }
     pub(crate) async fn check_command(
         &self,
         command: &str,
