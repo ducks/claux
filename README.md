@@ -36,6 +36,27 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 
 Background jobs retain the same Bash permissions, sandbox, and timeout (two minutes by default, at most ten minutes). Up to four jobs run concurrently; the latest 32 results are retained in memory, with up to 50 KB captured per output stream. Jobs share your working directory, so avoid conflicting writes. They survive turn cancellation but stop on session close, model switch, or normal application exit. They are not persistent services and cannot be resumed after restart. One-shot runs and sub-agents remain foreground-only. `/undo-turn` waits until jobs have stopped.
 
+## Automatic chat continuation
+
+In the REPL and TUI, ask for a change normally. For multi-step work Claux asks
+the model to record its plan with TodoWrite. When an answer ends with open
+steps, an uninspected background review, or proposed changes without action,
+Claux can continue in the same turn. The continuation appears as a labeled
+coordinator message in history. It shares the existing round limit, permissions
+and undo checkpoint. Up to three automatic continuations can occur per request.
+
+Claux pauses on a reported blocker, denied permission, or a continuation with
+no new successful tool action. Ctrl+C interrupts. A steering message supersedes
+the old plan. The controller uses structured tool activity and cannot detect
+every unmet requirement in a text-only reply. A reported completion is a model
+claim. Use `/verify` for independent check results.
+
+Use `/goal` to inspect the latest tracked request and `/goal resume` to ask
+Claux to reconcile unfinished work in the original workspace. Restoring a
+session does not replay actions or restore model control of old workers.
+The private goal file in the session's verification directory contains the
+request (up to 8 KiB), steps, status and outstanding worker IDs.
+
 ## Verified coding tasks
 
 In trusted projects, ordinary TUI and REPL chat discover checks before each

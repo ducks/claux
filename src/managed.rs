@@ -207,7 +207,7 @@ fn task_dir(id: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -228,7 +228,7 @@ fn private_file(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("missing parent")?)?;
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;

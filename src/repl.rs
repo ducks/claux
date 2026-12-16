@@ -144,6 +144,12 @@ pub async fn run(
                 // /resume with an id: switch which session this REPL is
                 // writing to, so the resumed conversation continues in
                 // place instead of copying itself into the current session.
+                CommandResult::Async(commands::AsyncCommand::Goal) => {
+                    match crate::query::goal::show(&session::extract_session_id(&session_path)) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => eprintln!("{error}"),
+                    }
+                }
                 CommandResult::Async(commands::AsyncCommand::Verify(arg)) => {
                     match engine.verify_command(&session::extract_session_id(&session_path), &arg) {
                         Ok(text) => println!("{text}"),
@@ -271,7 +277,12 @@ pub async fn run(
         print!("\n\x1b[1;32m❯\x1b[0m ");
         stdout().flush()?;
 
-        engine.prepare_chat(&session::extract_session_id(&session_path))?;
+        if let Err(error) =
+            engine.prepare_chat(&session::extract_session_id(&session_path), trimmed)
+        {
+            eprintln!("Chat: {error}");
+            continue;
+        }
         let steering = engine.steering_queue();
         let (tx, mut rx) = mpsc::channel::<StreamEvent>(256);
         let model_name = engine.model().to_string();
