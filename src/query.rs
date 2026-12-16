@@ -43,7 +43,7 @@ impl Default for TokenEstimates {
 /// The query engine: conversation loop that sends messages, streams responses,
 /// dispatches tools, and continues until the assistant stops.
 pub struct Engine {
-    verification: Option<crate::managed::verification::ChatPlan>,
+    verification: crate::managed::verification::ChatSettings,
     provider: Box<dyn Provider>,
     tools: ToolRegistry,
     permissions: PermissionChecker,
@@ -402,7 +402,7 @@ impl Engine {
             fixed_context_overhead,
             last_compaction_notice: None,
             last_failure: None,
-            verification: None,
+            verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         }
     }
@@ -449,7 +449,7 @@ impl Engine {
             fixed_context_overhead,
             last_compaction_notice: None,
             last_failure: None,
-            verification: None,
+            verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         }
     }
@@ -486,7 +486,11 @@ impl Engine {
         };
     }
 
-    fn finish_checkpoint(&mut self) {
+    pub(crate) fn checkpoint_baseline(&self) -> Option<&PendingCheckpoint> {
+        self.pending_checkpoint.as_ref()
+    }
+
+    pub(crate) fn finish_checkpoint(&mut self) {
         let Some(pending) = self.pending_checkpoint.take() else {
             return;
         };
@@ -782,7 +786,7 @@ impl Engine {
     }
 
     pub fn set_messages(&mut self, messages: Vec<Message>) {
-        self.verification = None;
+        self.verification.reset();
         self.provider.reset_session();
         self.permissions.reset_session();
         self.tools.reset_session();
@@ -1516,7 +1520,7 @@ impl Engine {
     ) -> Result<()> {
         self.start_recording();
         self.begin_checkpoint();
-        let result = if let Some(plan) = self.verification.take() {
+        let result = if let Some(plan) = self.verification.next.take() {
             plan.execute(self, user_input, &tx, &cancel).await
         } else {
             let message = self.take_user_message(user_input);
@@ -1528,6 +1532,23 @@ impl Engine {
         result
     }
 
+    pub fn chat_settings(&mut self) -> &mut crate::managed::verification::ChatSettings {
+        &mut self.verification
+    }
+
+    pub fn prepare_chat(&mut self, session: &str) -> Result<()> {
+        self.verification.prepare(session);
+        if self
+            .tools
+            .set_criteria(self.verification.next.as_ref().is_some_and(|p| p.automatic))?
+        {
+            self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
+            self.last_request_usage = None;
+            self.provider.reset_session();
+        }
+        Ok(())
+    }
+
     pub fn verify_command(&mut self, session: &str, arg: &str) -> Result<String> {
         crate::managed::verification::command(&mut self.verification, session, arg)
     }
@@ -1537,9 +1558,13 @@ impl Engine {
         prompt: &str,
         tx: mpsc::Sender<StreamEvent>,
         cancel: tokio_util::sync::CancellationToken,
+        checks: Option<&[String]>,
     ) -> Result<()> {
         let message = self.take_user_message(prompt);
-        self.run_turn(message, tx, true, cancel).await
+        self.verification.active_checks = checks.map(|list| list.to_vec());
+        let result = self.run_turn(message, tx, true, cancel).await;
+        self.verification.active_checks = None;
+        result
     }
 
     /// The turn loop: chat -> tools -> chat -> ... until the assistant
@@ -1615,6 +1640,14 @@ impl Engine {
             let mut effective_system_prompt = retry_prompt
                 .as_ref()
                 .map(|prompt| format!("{}\n\n{prompt}", self.system_prompt));
+            if let Some(checks) = &self.verification.active_checks {
+                let prompt =
+                    effective_system_prompt.get_or_insert_with(|| self.system_prompt.clone());
+                prompt.push_str("\n\nFor coding changes, use ProposeCriteria to state observable outcomes before editing. Skip it for questions. Identify any unmet requirement or manual check in your answer.");
+                if !checks.is_empty() {
+                    prompt.push_str(&format!(" After edits the coordinator will run {checks:?}. Avoid duplicating these checks. Do not claim they passed before seeing results."));
+                }
+            }
             let jobs = self.jobs().snapshots();
             if !jobs.is_empty() {
                 // Only trusted lifecycle metadata belongs in instructions.
@@ -4244,7 +4277,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
-            verification: None,
+            verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 
@@ -4338,7 +4371,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
-            verification: None,
+            verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 
@@ -5965,7 +5998,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
-            verification: None,
+            verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 
@@ -6051,7 +6084,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
-            verification: None,
+            verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 

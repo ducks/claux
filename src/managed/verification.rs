@@ -3,6 +3,8 @@
 use super::*;
 use crate::checkpoint::PendingCheckpoint;
 use crate::tools::task_report::State;
+mod discovery;
+pub(crate) use discovery::discover;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +66,12 @@ pub async fn run(
         ));
     };
     let fingerprint = before.fingerprint();
+    if plan.checks.is_empty() {
+        return Ok((
+            json!({"status":"unavailable","reason":"No supported check found. Use /verify plan.toml."}),
+            None,
+        ));
+    }
     drop(before);
     let mut records = Vec::new();
     let mut status = "passed";
@@ -143,16 +151,64 @@ pub async fn run(
 pub(crate) struct ChatPlan {
     dir: PathBuf,
     plan: Plan,
+    pub automatic: bool,
 }
 
-pub(crate) fn command(slot: &mut Option<ChatPlan>, session: &str, arg: &str) -> Result<String> {
+#[derive(Default)]
+pub(crate) struct ChatSettings {
+    pub active_checks: Option<Vec<String>>,
+    pub trusted: bool,
+    enabled: Option<bool>,
+    pub next: Option<ChatPlan>,
+}
+
+impl ChatSettings {
+    pub fn reset(&mut self) {
+        self.active_checks = None;
+        self.enabled = None;
+        self.next = None;
+    }
+    pub fn prepare(&mut self, session: &str) {
+        self.active_checks = None;
+        if self.next.is_some() || !self.enabled.unwrap_or(self.trusted) {
+            return;
+        }
+        if let Ok(dir) = directory(session) {
+            self.next = Some(ChatPlan {
+                dir,
+                plan: discover(Path::new(".")),
+                automatic: true,
+            });
+        }
+    }
+}
+
+fn directory(session: &str) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let dir = dirs::data_local_dir()
+    Ok(dirs::data_local_dir()
         .context("Missing data directory")?
         .join("claux/verification")
-        .join(format!("{:x}", Sha256::digest(session.as_bytes())));
+        .join(format!("{:x}", Sha256::digest(session.as_bytes()))))
+}
+
+pub(crate) fn command(settings: &mut ChatSettings, session: &str, arg: &str) -> Result<String> {
+    let dir = directory(session)?;
+    let slot = &mut settings.next;
     match arg.trim() {
+        "auto" => {
+            *slot = None;
+            settings.enabled = Some(true);
+            let plan = discover(Path::new("."));
+            if plan.checks.is_empty() {
+                return Ok("Automatic verification on. No supported checks found here. Use /verify plan.toml for custom checks.".into());
+            }
+            Ok(format!(
+                "Automatic verification after edits: {:?}. Up to two repairs.",
+                plan.checks
+            ))
+        }
         "off" => {
+            settings.enabled = Some(false);
             *slot = None;
             Ok("Verification disarmed.".into())
         }
@@ -162,7 +218,7 @@ pub(crate) fn command(slot: &mut Option<ChatPlan>, session: &str, arg: &str) -> 
             }
             let path = dir.join("latest.json");
             if !path.exists() {
-                return Ok("Use /verify plan.toml to check your next request.".into());
+                return Ok(format!("Automatic verification {}. No evidence yet. Use /verify auto or /verify plan.toml.",if settings.enabled.unwrap_or(settings.trusted){"on"}else{"off"}));
             }
             let record: Value = serde_json::from_reader(File::open(path)?)?;
             let record = current(&std::env::current_dir()?, record);
@@ -183,7 +239,11 @@ pub(crate) fn command(slot: &mut Option<ChatPlan>, session: &str, arg: &str) -> 
                 "Next request will run {:?} with up to {} repairs. Use /verify off to cancel.",
                 plan.checks, plan.repairs
             );
-            *slot = Some(ChatPlan { dir, plan });
+            *slot = Some(ChatPlan {
+                dir,
+                plan,
+                automatic: false,
+            });
             Ok(text)
         }
     }
@@ -194,6 +254,13 @@ fn summary(record: &Value) -> String {
         "Verification {}.",
         record["status"].as_str().unwrap_or("unavailable")
     );
+    if let Some(reason) = record["reason"].as_str() {
+        text.push(' ');
+        text.push_str(reason);
+    }
+    if let Some(outcomes) = record.get("proposed_outcomes") {
+        text.push_str(&format!("\nProposed outcomes for human review: {outcomes}"));
+    }
     for check in record["checks"].as_array().into_iter().flatten() {
         text.push_str(&format!(
             "\n{} — {} (exit {}) · {}",
@@ -215,17 +282,85 @@ impl ChatPlan {
         let path = self.dir.join("latest.json");
         let mut record =
             json!({"status":"incomplete","input_id":id,"objective":objective,"plan":self.plan});
-        write_json(&path, &record)?;
-        let baseline = PendingCheckpoint::capture().ok();
-        let mut next=format!("{objective}\n\nAcceptance criteria: {:?}. Claux will run {:?} after your answer. Flag anything that needs human review.",self.plan.criteria,self.plan.checks);
-        let mut attempts = Vec::new();
+        let mut next = if self.automatic {
+            objective.to_owned()
+        } else {
+            write_json(&path, &record)?;
+            format!("{objective}\n\nAcceptance criteria: {:?}. Claux will run {:?} after your answer. Flag anything that needs human review.",self.plan.criteria,self.plan.checks)
+        };
+        let mut attempts: Vec<Value> = Vec::new();
         loop {
             engine
-                .verified_round(&next, tx.clone(), cancel.clone())
+                .verified_round(
+                    &next,
+                    tx.clone(),
+                    cancel.clone(),
+                    self.automatic.then_some(self.plan.checks.as_slice()),
+                )
                 .await?;
             if cancel.is_cancelled() {
+                if self.automatic && attempts.is_empty() {
+                    return Ok(());
+                }
                 record["status"] = json!("cancelled");
                 break;
+            }
+            if self.automatic && attempts.is_empty() {
+                if !engine.tool_trace().iter().any(|t| {
+                    !t.is_error && matches!(t.name.as_str(), "Write" | "Edit" | "Bash" | "Agent")
+                }) {
+                    return Ok(());
+                }
+                let after = PendingCheckpoint::capture().ok();
+                match (engine.checkpoint_baseline(), &after) {
+                    (Some(a), Some(b)) if a.fingerprint() == b.fingerprint() => return Ok(()),
+                    (Some(_), Some(_)) => {}
+                    _ => {
+                        record["status"] = json!("unavailable");
+                        record["reason"] = json!("Cannot establish changes in this Git worktree.");
+                    }
+                }
+                private_dir(&self.dir)?;
+                if let Some(proposal) = engine
+                    .tool_trace()
+                    .iter()
+                    .rev()
+                    .find(|t| t.name == "ProposeCriteria" && !t.is_error)
+                {
+                    record["proposed_outcomes"] = proposal.input["criteria"].clone();
+                    let _ = tx
+                        .send(StreamEvent::Notice(format!(
+                            "For review: {}",
+                            record["proposed_outcomes"]
+                        )))
+                        .await;
+                }
+                record["automatic"] = json!(true);
+                write_json(&path, &record)?;
+                if record["status"] == "unavailable" {
+                    break;
+                }
+                if !self.plan.criteria.is_empty() {
+                    let _ = tx
+                        .send(StreamEvent::Notice(format!(
+                            "Acceptance criteria: {}",
+                            self.plan.criteria.join(". ")
+                        )))
+                        .await;
+                }
+            }
+            if let Some(previous) = attempts.last() {
+                if PendingCheckpoint::capture()
+                    .is_ok_and(|now| previous["fingerprint"] == now.fingerprint())
+                {
+                    record
+                        .as_object_mut()
+                        .unwrap()
+                        .extend(previous.as_object().unwrap().clone());
+                    record["reason"] =
+                        json!("Repair made no workspace change. Inspect the failing check.");
+                    break;
+                }
             }
             let (result, repair) = run(
                 &self.dir,
@@ -260,7 +395,8 @@ impl ChatPlan {
             }
         }
         record["attempts"] = json!(attempts);
-        record["diff"] = json!(baseline.and_then(|b| b.finish().ok()).map(|c| c.diff()));
+        engine.finish_checkpoint();
+        record["diff"] = json!(engine.last_turn_diff());
         write_json(&self.dir.join(format!("{id}.json")), &record)?;
         write_json(&path, &record)?;
         let _ = tx

@@ -42,6 +42,16 @@ fn structured_handoff_holds_queued_inputs_until_explicit_resume() {
 }
 
 #[test]
+fn chat_stops_if_the_repair_does_not_change_the_worktree() {
+    run_scenario(false, Some("unchanged"));
+}
+
+#[test]
+fn trusted_chat_discovers_checks_repairs_an_edit_and_skips_questions() {
+    run_scenario(false, Some("automatic"));
+}
+
+#[test]
 fn chat_verification_repairs_once_then_disarms() {
     run_scenario(false, Some("chat"));
 }
@@ -333,7 +343,15 @@ fn run_scenario(structured_report: bool, verification: Option<&'static str>) {
                 "follow-up answer"
             };
             let chat = verification == Some("chat");
-            let delta = if verification.is_some() && count == if chat { 2 } else { 3 } {
+            let delta = if matches!(verification, Some("automatic" | "unchanged")) && count == 1 {
+                json!({"role":"assistant","tool_calls":[
+                    {"index":0,"id":"proposal","type":"function","function":{"name":"ProposeCriteria","arguments":json!({"criteria":["fixed.txt contains fixed"]}).to_string()}},
+                    {"index":1,"id":"initial","type":"function","function":{"name":"Write","arguments":json!({"file_path":"fixed.txt","content":"broken"}).to_string()}}
+                ]})
+            } else if verification.is_some()
+                && verification != Some("unchanged")
+                && count == if chat { 2 } else { 3 }
+            {
                 json!({"role":"assistant","tool_calls":[{"index":0,"id":"fix","type":"function","function":{"name":"Write","arguments":json!({"file_path":"fixed.txt","content":"fixed"}).to_string()}}]})
             } else if structured_report {
                 json!({"role":"assistant","content":"Narration is not the handoff. ","tool_calls":[{"index":0,"id":format!("report-{count}"),"type":"function","function":{"name":"TaskReport","arguments":json!({"state":if count == 1 {"waiting"} else {"ready_for_review"},"summary":text}).to_string()}}]})
@@ -367,7 +385,12 @@ context_window = 32000
     )
     .unwrap();
     let plan = home.path().join("plan.toml");
-    if verification == Some("chat") {
+    if matches!(verification, Some("chat" | "automatic" | "unchanged")) {
+        let automatic = verification != Some("chat");
+        let unchanged = verification == Some("unchanged");
+        if automatic {
+            fs::write(repo.join("Makefile"), "test:\n\tgrep -q fixed fixed.txt\n").unwrap();
+        }
         use std::process::Stdio;
         fs::write(
             &plan,
@@ -383,6 +406,11 @@ context_window = 32000
             .env("CLAUX_NO_UPDATE_CHECK", "1")
             .arg("--config")
             .arg(&config)
+            .args(if automatic {
+                vec!["--trust-project"]
+            } else {
+                vec![]
+            })
             .args(["--permission-mode", "bypass"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -413,12 +441,23 @@ context_window = 32000
             bytes
         });
         let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "/verify {}\nfix file", plan.display()).unwrap();
+        if automatic {
+            writeln!(stdin, "fix file").unwrap()
+        } else {
+            writeln!(stdin, "/verify {}\nfix file", plan.display()).unwrap();
+        }
         release_tx.send(()).unwrap();
         let recv = || requests_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(recv().to_string().contains("file contains fixed"));
+        if automatic {
+            assert!(recv()["tools"].to_string().contains("ProposeCriteria"));
+            recv();
+        } else {
+            assert!(recv().to_string().contains("file contains fixed"));
+        }
         assert!(recv().to_string().contains("coordinator ran"));
-        recv();
+        if !unchanged {
+            recv();
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let evidence = home.path().join("data/claux/verification");
         let latest = fs::read_dir(evidence)
@@ -430,6 +469,14 @@ context_window = 32000
             .join("latest.json");
         loop {
             let record: Value = serde_json::from_slice(&fs::read(&latest).unwrap()).unwrap();
+            if unchanged && record["status"] == "failed" {
+                assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
+                assert!(record["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no workspace change"));
+                break;
+            }
             if record["status"] == "passed" {
                 assert_eq!(record["attempts"].as_array().unwrap().len(), 2);
                 break;
@@ -437,7 +484,8 @@ context_window = 32000
             assert!(std::time::Instant::now() < deadline, "{record}");
             std::thread::sleep(Duration::from_millis(30));
         }
-        while ready.recv_timeout(Duration::from_secs(10)).unwrap() < 3 {}
+        while ready.recv_timeout(Duration::from_secs(10)).unwrap() < if automatic { 2 } else { 3 } {
+        }
         writeln!(stdin, "/verify\nexplain file").unwrap();
         recv();
         drop(stdin);
@@ -450,6 +498,23 @@ context_window = 32000
         assert!(String::from_utf8_lossy(&reader.join().unwrap()).contains("Last verified request"));
         let record: Value = serde_json::from_slice(&fs::read(&latest).unwrap()).unwrap();
         assert_eq!(record["objective"], "fix file");
+        if automatic {
+            assert_eq!(
+                record["proposed_outcomes"],
+                json!(["fixed.txt contains fixed"])
+            );
+        }
+        if unchanged {
+            assert_eq!(record["status"], "failed");
+            stop_tx.send(()).unwrap();
+            server.join().unwrap();
+            return;
+        }
+        if automatic {
+            assert_eq!(record["plan"]["checks"], json!(["make test"]));
+            assert_eq!(record["attempts"][0]["status"], "failed");
+            assert_eq!(record["attempts"][1]["status"], "passed");
+        }
         assert_eq!(fs::read_to_string(repo.join("fixed.txt")).unwrap(), "fixed");
         stop_tx.send(()).unwrap();
         server.join().unwrap();

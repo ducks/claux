@@ -271,6 +271,7 @@ pub async fn run(
         print!("\n\x1b[1;32m❯\x1b[0m ");
         stdout().flush()?;
 
+        engine.prepare_chat(&session::extract_session_id(&session_path))?;
         let steering = engine.steering_queue();
         let (tx, mut rx) = mpsc::channel::<StreamEvent>(256);
         let model_name = engine.model().to_string();

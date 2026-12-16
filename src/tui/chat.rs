@@ -930,6 +930,7 @@ async fn run_session(
             }
 
             // Regular message -- start streaming
+            engine.prepare_chat(session_id)?;
             app.add_message("user", &trimmed);
             app.mode = Mode::Streaming;
             app.stream_buffer.clear();

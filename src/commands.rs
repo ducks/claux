@@ -88,8 +88,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/verify",
         aliases: &[],
-        summary: "Check the next request, show last evidence, or disarm",
-        arg: Some("[plan.toml | off]"),
+        summary: "Discover project checks, pin a plan, or show evidence",
+        arg: Some("[auto | off | plan.toml]"),
         tui_only: false,
     },
     CommandSpec {
