@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{cli, config, query::StreamEvent, session};
-mod verification;
+pub(crate) mod verification;
 
 #[derive(Subcommand)]
 pub enum TaskCommand {
@@ -981,11 +981,12 @@ async fn work(dir: &Path) -> Result<()> {
         }
         let (record, repair) = verification::run(
             dir,
-            &input,
+            &input.id,
             plan,
             &mut engine,
             &cancel,
             attempts.len() as u8,
+            None,
         )
         .await?;
         attempts.push(record.clone());

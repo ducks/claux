@@ -200,7 +200,7 @@ pub fn list_sessions() -> Result<Vec<(String, PathBuf)>> {
 }
 
 /// Extract session ID from path (file stem for file paths, or after "sqlite://" for SQLite paths).
-fn extract_session_id(path: &std::path::Path) -> String {
+pub(crate) fn extract_session_id(path: &std::path::Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())

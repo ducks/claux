@@ -53,7 +53,14 @@ claux task wait TASK_ID
 claux task status TASK_ID
 ```
 
-In the TUI use `/task start-verified acceptance.toml Fix empty name parsing`, then
+For ordinary TUI or REPL chat, enter `/verify acceptance.toml` and send your
+request. The plan applies once. Checks run after the model answers, with
+interactive Bash approvals. Repairs stay in the same conversation and share
+the original undo checkpoint. Use `/verify off` before sending to disarm, or
+`/verify` to inspect the last checked request, including after session resume.
+An armed plan is in memory only. Changing sessions or models clears it.
+
+For a background task in the TUI use `/task start-verified acceptance.toml Fix empty name parsing`, then
 `/task refresh`. The worktree starts at HEAD. Configure Bash permissions for
 the exact commands you want the worker to run. Checks requiring a prompt
 are blocked. Each command has two minutes within the existing turn deadline.

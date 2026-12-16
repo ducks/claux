@@ -843,6 +843,14 @@ async fn run_session(
                         return Ok(Action::Home);
                     }
                     CommandResult::Async(async_cmd) => match async_cmd {
+                        commands::AsyncCommand::Verify(arg) => {
+                            match engine.verify_command(session_id, &arg) {
+                                Ok(text) => app.add_message("system", &text),
+                                Err(error) => {
+                                    app.add_message("error", &format!("Verification: {error}"))
+                                }
+                            }
+                        }
                         commands::AsyncCommand::Resume(Some(prefix)) => {
                             // Resuming is a session switch, not a history
                             // mutation.  Returning to the top-level loop lets
@@ -1232,7 +1240,7 @@ async fn drive_streaming<B: ratatui::backend::Backend>(
                             app.add_message("system", &n);
                         }
                         StreamEvent::Notice(n) => {
-                            app.set_activity("Processing context");
+                            app.set_activity(if n.starts_with("Checking ") {"Running acceptance checks"} else {"Processing context"});
                             flush_stream_buffer(app);
                             app.add_message("system", &n);
                         }

@@ -62,6 +62,7 @@ impl PendingCheckpoint {
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         };
+        field(self.root.as_os_str().as_encoded_bytes());
         for (path, state) in &self.before {
             field(path.as_os_str().as_encoded_bytes());
             match state {

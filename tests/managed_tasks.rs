@@ -42,6 +42,11 @@ fn structured_handoff_holds_queued_inputs_until_explicit_resume() {
 }
 
 #[test]
+fn chat_verification_repairs_once_then_disarms() {
+    run_scenario(false, Some("chat"));
+}
+
+#[test]
 fn verification_repairs_and_invalidates_after_edit() {
     run_scenario(true, Some("bypass"));
 }
@@ -327,7 +332,8 @@ fn run_scenario(structured_report: bool, verification: Option<&'static str>) {
             } else {
                 "follow-up answer"
             };
-            let delta = if verification.is_some() && count == 3 {
+            let chat = verification == Some("chat");
+            let delta = if verification.is_some() && count == if chat { 2 } else { 3 } {
                 json!({"role":"assistant","tool_calls":[{"index":0,"id":"fix","type":"function","function":{"name":"Write","arguments":json!({"file_path":"fixed.txt","content":"fixed"}).to_string()}}]})
             } else if structured_report {
                 json!({"role":"assistant","content":"Narration is not the handoff. ","tool_calls":[{"index":0,"id":format!("report-{count}"),"type":"function","function":{"name":"TaskReport","arguments":json!({"state":if count == 1 {"waiting"} else {"ready_for_review"},"summary":text}).to_string()}}]})
@@ -361,6 +367,94 @@ context_window = 32000
     )
     .unwrap();
     let plan = home.path().join("plan.toml");
+    if verification == Some("chat") {
+        use std::process::Stdio;
+        fs::write(
+            &plan,
+            "criteria=['file contains fixed']\nchecks=['grep -q fixed fixed.txt']\nrepairs=1",
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_claux"))
+            .current_dir(&repo)
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("CLAUX_TEST_KEY", "fixture")
+            .env("CLAUX_NO_UPDATE_CHECK", "1")
+            .arg("--config")
+            .arg(&config)
+            .args(["--permission-mode", "bypass"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Wait for the idle prompt before sending /verify so it cannot be
+        // consumed as mid-turn steering while the session is still saving.
+        let mut stdout = child.stdout.take().unwrap();
+        let (idle, ready) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut buf = [0; 1024];
+            let mut prompts = 0;
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                let count = String::from_utf8_lossy(&bytes)
+                    .matches("\x1b[1;34m>\x1b[0m ")
+                    .count();
+                if count > prompts {
+                    prompts = count;
+                    idle.send(count).unwrap();
+                }
+            }
+            bytes
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "/verify {}\nfix file", plan.display()).unwrap();
+        release_tx.send(()).unwrap();
+        let recv = || requests_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(recv().to_string().contains("file contains fixed"));
+        assert!(recv().to_string().contains("coordinator ran"));
+        recv();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let evidence = home.path().join("data/claux/verification");
+        let latest = fs::read_dir(evidence)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("latest.json");
+        loop {
+            let record: Value = serde_json::from_slice(&fs::read(&latest).unwrap()).unwrap();
+            if record["status"] == "passed" {
+                assert_eq!(record["attempts"].as_array().unwrap().len(), 2);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{record}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        while ready.recv_timeout(Duration::from_secs(10)).unwrap() < 3 {}
+        writeln!(stdin, "/verify\nexplain file").unwrap();
+        recv();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&reader.join().unwrap()).contains("Last verified request"));
+        let record: Value = serde_json::from_slice(&fs::read(&latest).unwrap()).unwrap();
+        assert_eq!(record["objective"], "fix file");
+        assert_eq!(fs::read_to_string(repo.join("fixed.txt")).unwrap(), "fixed");
+        stop_tx.send(()).unwrap();
+        server.join().unwrap();
+        return;
+    }
     let report_args: &[&str] = if let Some(mode) = verification {
         fs::write(
             &plan,

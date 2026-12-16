@@ -144,6 +144,12 @@ pub async fn run(
                 // /resume with an id: switch which session this REPL is
                 // writing to, so the resumed conversation continues in
                 // place instead of copying itself into the current session.
+                CommandResult::Async(commands::AsyncCommand::Verify(arg)) => {
+                    match engine.verify_command(&session::extract_session_id(&session_path), &arg) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => eprintln!("Verification: {error}"),
+                    }
+                }
                 CommandResult::Async(commands::AsyncCommand::Resume(Some(ref prefix))) => {
                     match session::find_session(prefix)? {
                         Some((sid, path)) => {
