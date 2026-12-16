@@ -195,8 +195,12 @@ pub async fn execute(
     let (action, argument) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let argument = argument.trim();
     match action {
-        "" | "help" => Ok(HELP.into()),
-        "start" | "start-worktree" | "start-edit" => {
+        "" | "help" => Ok(format!("{HELP}\n/task start-verified <plan.toml> <instructions> — edit in a worktree and run the selected checks")),
+        "start" | "start-worktree" | "start-edit" | "start-verified" => {
+            let (plan,argument)=if action=="start-verified"{
+                let (path,prompt)=argument.split_once(char::is_whitespace).context("Use /task start-verified <plan.toml> <instructions>")?;
+                (Some(path),prompt.trim())
+            }else{(None,argument)};
             ensure!(!argument.is_empty(), "Provide task instructions.\n{HELP}");
             let binding = binding.context("Current session has no model binding")?;
             let resolved = args.load_config()?.resolve_binding(binding)?;
@@ -209,10 +213,13 @@ pub async fn execute(
                 profile.as_str(),
                 "--structured-report",
             ];
-            if matches!(action, "start-worktree" | "start-edit") {
+            if let Some(path)=plan{
+                command.extend(["--acceptance",path]);
+            }
+            if matches!(action, "start-worktree" | "start-edit" | "start-verified") {
                 command.push("--worktree");
             }
-            if action == "start-edit" {
+            if matches!(action,"start-edit"|"start-verified") {
                 command.extend(["--permission-mode", "accept-edits"]);
             }
             let state = run_cli(args, &command).await?;
@@ -241,10 +248,31 @@ pub async fn execute(
                 .as_str()
                 .map(|q| format!("\nQuestion: {q}"))
                 .unwrap_or_default();
-            let display = format!(
+            let mut display = format!(
                 "{}\nReport: {summary}{question}\nRecent activity:\n{activity}",
                 task_summary(&state)
             );
+            if let Some(v) = state.get("verification") {
+                display.push_str(&format!(
+                    "\nObjective: {}\nCriteria: {}\nVerification: {}\nEvidence directory: {dir}",
+                    state["objective"].as_str().unwrap_or_default(),
+                    state["acceptance"]["criteria"],
+                    v["status"].as_str().unwrap_or("unknown")
+                ));
+                for check in v["checks"].as_array().into_iter().flatten() {
+                    display.push_str(&format!(
+                        "\n{} — {} (exit {}) · {}",
+                        check["command"], check["status"], check["exit_code"], check["artifact"]
+                    ));
+                }
+                if let Some(diff) = v["diff"].as_str() {
+                    display.push_str(&format!(
+                        "\nLast input diff:\n{}",
+                        crate::utils::truncate_str(diff, 12000)
+                    ));
+                }
+                display = crate::utils::sanitize_terminal_text(&display);
+            }
             *selected_task = Some(id.to_string());
             Ok(display)
         }

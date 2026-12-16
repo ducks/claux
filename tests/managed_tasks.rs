@@ -33,12 +33,22 @@ fn json_output(output: Output) -> Value {
 
 #[test]
 fn detached_followups_worktrees_and_event_replay() {
-    run_scenario(false);
+    run_scenario(false, None);
 }
 
 #[test]
 fn structured_handoff_holds_queued_inputs_until_explicit_resume() {
-    run_scenario(true);
+    run_scenario(true, None);
+}
+
+#[test]
+fn verification_repairs_and_invalidates_after_edit() {
+    run_scenario(true, Some("bypass"));
+}
+
+#[test]
+fn verification_cannot_override_plan_permissions() {
+    run_scenario(true, Some("plan"));
 }
 
 #[test]
@@ -239,7 +249,7 @@ context_window = 32000
     server.join().unwrap();
 }
 
-fn run_scenario(structured_report: bool) {
+fn run_scenario(structured_report: bool, verification: Option<&'static str>) {
     let home = tempfile::tempdir().unwrap();
     let repo = home.path().join("repo");
     fs::create_dir(&repo).unwrap();
@@ -307,7 +317,7 @@ fn run_scenario(structured_report: bool) {
             if count == 1 {
                 release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
             }
-            if count == 3 {
+            if count == 3 && verification.is_none() {
                 // Leave this stream open long enough to exercise cancellation.
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
@@ -317,7 +327,9 @@ fn run_scenario(structured_report: bool) {
             } else {
                 "follow-up answer"
             };
-            let delta = if structured_report {
+            let delta = if verification.is_some() && count == 3 {
+                json!({"role":"assistant","tool_calls":[{"index":0,"id":"fix","type":"function","function":{"name":"Write","arguments":json!({"file_path":"fixed.txt","content":"fixed"}).to_string()}}]})
+            } else if structured_report {
                 json!({"role":"assistant","content":"Narration is not the handoff. ","tool_calls":[{"index":0,"id":format!("report-{count}"),"type":"function","function":{"name":"TaskReport","arguments":json!({"state":if count == 1 {"waiting"} else {"ready_for_review"},"summary":text}).to_string()}}]})
             } else {
                 json!({"role":"assistant","content":text})
@@ -348,7 +360,20 @@ context_window = 32000
         ),
     )
     .unwrap();
-    let report_args: &[&str] = if structured_report {
+    let plan = home.path().join("plan.toml");
+    let report_args: &[&str] = if let Some(mode) = verification {
+        fs::write(
+            &plan,
+            "criteria=['file contains fixed']\nchecks=['grep -q fixed fixed.txt']\nrepairs=1",
+        )
+        .unwrap();
+        &[
+            "--acceptance",
+            plan.to_str().unwrap(),
+            "--permission-mode",
+            mode,
+        ]
+    } else if structured_report {
         &["--structured-report"]
     } else {
         &[]
@@ -399,6 +424,31 @@ context_window = 32000
     release_tx.send(()).unwrap();
     let second = json_output(cli(home.path(), &["task", "wait", id, "--timeout", "30"]));
     let second_request = requests_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    if let Some(mode) = verification {
+        let v = &second["verification"];
+        if mode == "plan" {
+            assert_eq!(v["status"], "blocked", "{second}");
+            assert!(requests_rx.try_recv().is_err());
+        } else {
+            assert_eq!(v["status"], "passed", "{second}");
+            assert_eq!(v["attempts"][0]["checks"][0]["exit_code"], 2);
+            assert_eq!(v["checks"][0]["exit_code"], 0);
+            assert!(v["diff"].as_str().unwrap().contains("fixed.txt"));
+            assert!(requests_rx
+                .try_recv()
+                .unwrap()
+                .to_string()
+                .contains("coordinator ran"));
+            let path = Path::new(started["cwd"].as_str().unwrap()).join("fixed.txt");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "fixed");
+            fs::write(path, "later edit").unwrap();
+            let state = json_output(cli(home.path(), &["task", "status", id]));
+            assert_eq!(state["verification"]["status"], "stale");
+        }
+        stop_tx.send(()).unwrap();
+        server.join().unwrap();
+        return;
+    }
     if structured_report {
         assert_eq!(second["task_report"]["state"], "ready_for_review");
         let state = json_output(cli(home.path(), &["task", "status", id]));

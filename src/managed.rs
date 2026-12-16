@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{cli, config, query::StreamEvent, session};
+mod verification;
 
 #[derive(Subcommand)]
 pub enum TaskCommand {
@@ -27,6 +28,9 @@ pub enum TaskCommand {
         /// Enable TaskReport handoffs (waiting, needs_input, ready_for_review, failed)
         #[arg(long)]
         structured_report: bool,
+        /// Pin criteria and Bash checks from a TOML file. Enables structured reports.
+        #[arg(long, value_name = "FILE")]
+        acceptance: Option<PathBuf>,
         /// Named model profile, resolved and pinned when the task is created
         #[arg(long)]
         model: Option<String>,
@@ -74,6 +78,8 @@ pub enum TaskCommand {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    #[serde(default)]
+    acceptance: Option<verification::Plan>,
     schema_version: u8,
     #[serde(default)]
     structured_report: bool,
@@ -494,6 +500,7 @@ pub(crate) fn start_model_task(
     ]);
     let (_, session) = session::create_session_with_model(resolved)?;
     let task = Task {
+        acceptance: None,
         schema_version: 1,
         structured_report: true,
         model_restrictions: Some(config::PermissionRulesConfig {
@@ -558,6 +565,7 @@ pub(crate) fn model_task_cancel(id: &str) -> Result<Value> {
 pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
     match command {
         TaskCommand::Start {
+            acceptance,
             prompt,
             cwd,
             worktree,
@@ -571,6 +579,10 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                 !prompt.trim().is_empty() && prompt.len() <= 40_000,
                 "prompt must contain 1–40000 bytes"
             );
+            let acceptance = acceptance
+                .as_ref()
+                .map(verification::Plan::load)
+                .transpose()?;
             let cwd = cwd.as_deref().unwrap_or(Path::new(".")).canonicalize()?;
             ensure!(cwd.is_dir(), "working directory is not a directory");
             // Resolve relative config paths before changing to the task worktree.
@@ -634,7 +646,8 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
             let (_, session) = session::create_session_with_model(&resolved)?;
             let task = Task {
                 schema_version: 1,
-                structured_report: *structured_report,
+                structured_report: *structured_report || acceptance.is_some(),
+                acceptance,
                 model_restrictions: None,
                 id,
                 cwd,
@@ -663,7 +676,24 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
             records.sort_by_key(|record| record["id"].as_str().unwrap_or_default().to_owned());
             println!("{}", serde_json::to_string(&records)?);
         }
-        TaskCommand::Status { id } => println!("{}", status(&task_dir(id)?)?),
+        TaskCommand::Status { id } => {
+            let dir = task_dir(id)?;
+            let mut state = status(&dir)?;
+            let task = read_task(&dir)?;
+            if let Some(plan) = task.acceptance {
+                let inputs = inbox(&dir)?;
+                state["objective"] = json!(inputs.first().map(|i| &i.prompt));
+                state["acceptance"] = json!(plan);
+                state["verification"] = json!({"status":"not_run"});
+                if state["status"] == "idle" && state["worker_active"] == false {
+                    let result: Value =
+                        serde_json::from_reader(File::open(dir.join("result.json"))?)?;
+                    state["verification"] =
+                        verification::current(&task.cwd, result["verification"].clone());
+                }
+            }
+            println!("{state}");
+        }
         TaskCommand::Send { id, prompt } => {
             let dir = task_dir(id)?;
             let _control = control_lock(&dir)?;
@@ -746,7 +776,12 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                         state["status"] == "idle",
                         "task did not complete; inspect task status and events"
                     );
-                    println!("{}", fs::read_to_string(dir.join("result.json"))?.trim());
+                    let mut result: Value =
+                        serde_json::from_reader(File::open(dir.join("result.json"))?)?;
+                    if let Some(evidence) = result.get_mut("verification") {
+                        *evidence = verification::current(&read_task(&dir)?.cwd, evidence.take());
+                    }
+                    println!("{result}");
                     break;
                 }
                 ensure!(
@@ -873,6 +908,13 @@ async fn work(dir: &Path) -> Result<()> {
         engine.enable_task_report();
         system_prompt.push_str(REPORT_INSTRUCTIONS);
     }
+    if let Some(plan) = &task.acceptance {
+        ensure!(
+            task.model_restrictions.is_none(),
+            "Read-only research workers cannot run acceptance checks"
+        );
+        system_prompt.push_str(&format!("\nAcceptance criteria: {:?}. The coordinator will run {:?} when you report ready_for_review. Address all criteria and identify any remaining manual review in your report.",plan.criteria,plan.checks));
+    }
     engine.set_system_prompt(system_prompt);
     let (_, messages) = session::load_session(&task.session)?;
     engine.set_messages(messages);
@@ -901,7 +943,6 @@ async fn work(dir: &Path) -> Result<()> {
     if dir.join("cancel").exists() {
         cancel.cancel();
     }
-    let (tx, rx) = tokio::sync::mpsc::channel(256);
     let monitor_cancel = cancel.clone();
     let monitor_dir = dir.to_owned();
     let timeout = task.timeout;
@@ -915,9 +956,46 @@ async fn work(dir: &Path) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
-    let consume = collect_events(dir.to_owned(), rx, cancel.clone());
-    let (response, collected) =
-        tokio::join!(engine.submit_streaming(prompt, tx, cancel.clone()), consume);
+    let baseline = task
+        .acceptance
+        .as_ref()
+        .and_then(|_| crate::checkpoint::PendingCheckpoint::capture().ok());
+    let mut next = prompt.clone();
+    let mut attempts = Vec::new();
+    let mut evidence = json!({"status":"not_run"});
+    let (response, collected) = loop {
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        let outcome = tokio::join!(
+            engine.submit_streaming(&next, tx, cancel.clone()),
+            collect_events(dir.to_owned(), rx, cancel.clone())
+        );
+        let Some(plan) = &task.acceptance else {
+            break outcome;
+        };
+        if outcome.0.is_err()
+            || outcome.1.is_err()
+            || cancel.is_cancelled()
+            || !verification::ready(&engine)
+        {
+            break outcome;
+        }
+        let (record, repair) = verification::run(
+            dir,
+            &input,
+            plan,
+            &mut engine,
+            &cancel,
+            attempts.len() as u8,
+        )
+        .await?;
+        attempts.push(record.clone());
+        let Some(message) = repair.filter(|_| !cancel.is_cancelled()) else {
+            evidence = record;
+            break outcome;
+        };
+        event(dir, "repair_started", json!({"attempt":attempts.len()}))?;
+        next = message;
+    };
     monitor.abort();
     session::save_engine(&task.session, &engine).inspect_err(|_| {
         let _ = session::write_engine_recovery(&task.session, &engine);
@@ -952,6 +1030,15 @@ async fn work(dir: &Path) -> Result<()> {
     };
     value["task_report"] = handoff.clone();
     value["input_id"] = json!(input.id);
+    if task.acceptance.is_some() {
+        if cancel.is_cancelled() {
+            evidence["status"] = json!("cancelled");
+        }
+        evidence["attempts"] = json!(attempts);
+        evidence["input_id"] = json!(input.id);
+        evidence["diff"] = json!(baseline.and_then(|b| b.finish().ok()).map(|c| c.diff()));
+        value["verification"] = evidence;
+    }
     write_json(&dir.join(format!("result-{}.json", input.id)), &value)?;
     write_json(&dir.join("result.json"), &value)?;
     write_json(&dir.join("report.json"), &handoff)?;
@@ -1014,7 +1101,7 @@ fn final_text(dir: &Path) -> Result<String> {
     for line in BufReader::new(File::open(dir.join("events.jsonl"))?).lines() {
         let event: Value = serde_json::from_str(&line?)?;
         match event["type"].as_str() {
-            Some("turn_started" | "retry") => text.clear(),
+            Some("turn_started" | "retry" | "repair_started") => text.clear(),
             Some("text") => text.push_str(event["data"]["text"].as_str().unwrap_or_default()),
             _ => {}
         }

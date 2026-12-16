@@ -48,11 +48,43 @@ impl PendingCheckpoint {
         Self::capture_from(&cwd)
     }
 
-    fn capture_from(cwd: &Path) -> Result<Self> {
+    pub(crate) fn capture_from(cwd: &Path) -> Result<Self> {
         let root = git_root(cwd)?;
         let paths = git_paths(&root)?;
         let before = snapshot_paths(&root, paths)?;
         Ok(Self { root, before })
+    }
+
+    pub(crate) fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut field = |bytes: &[u8]| {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        for (path, state) in &self.before {
+            field(path.as_os_str().as_encoded_bytes());
+            match state {
+                FileState::Missing => field(b"missing"),
+                FileState::Symlink(target) => {
+                    field(b"link");
+                    field(target.as_os_str().as_encoded_bytes());
+                }
+                FileState::File {
+                    contents,
+                    readonly,
+                    #[cfg(unix)]
+                    mode,
+                } => {
+                    field(b"file");
+                    field(&[*readonly as u8]);
+                    #[cfg(unix)]
+                    field(&mode.to_le_bytes());
+                    field(contents);
+                }
+            }
+        }
+        format!("{:x}", hash.finalize())
     }
 
     pub fn finish(self) -> Result<TurnCheckpoint> {

@@ -2488,6 +2488,24 @@ impl Engine {
         crate::permissions::apply_hook_verdicts(tool_name, input, result, &verdicts)
     }
 
+    pub(crate) async fn acceptance_check(
+        &self,
+        command: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(crate::tools::ToolOutput, Option<i32>)> {
+        let input = serde_json::json!({"command":command,"timeout":120000});
+        match self.decide_permission("Bash", &input, false).await {
+            PermissionResult::Allow => {}
+            PermissionResult::Deny(reason) => anyhow::bail!("Denied: {reason}"),
+            PermissionResult::Ask { .. } => anyhow::bail!("Bash requires interactive approval"),
+        }
+        self.fire_hook(&HookTrigger::OnToolStart).await;
+        anyhow::ensure!(!cancel.is_cancelled(), "Cancelled");
+        let result = self.tools.check_command(command, cancel.clone()).await;
+        self.fire_hook(&HookTrigger::OnToolComplete).await;
+        result
+    }
+
     async fn execute_authorized_tool(
         &mut self,
         index: usize,

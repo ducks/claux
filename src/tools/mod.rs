@@ -100,6 +100,21 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    pub(crate) async fn check_command(
+        &self,
+        command: &str,
+        cancel: CancellationToken,
+    ) -> Result<(ToolOutput, Option<i32>)> {
+        anyhow::ensure!(
+            self.tools
+                .iter()
+                .any(|t| t.name() == "Bash" && t.mcp_server().is_none()),
+            "Bash unavailable"
+        );
+        bash::BashTool::new(self.command_sandbox.clone())
+            .foreground(command, 120_000, cancel, None)
+            .await
+    }
     pub fn configure_managed_tasks(
         &mut self,
         config: &crate::config::Config,
