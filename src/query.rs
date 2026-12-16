@@ -43,6 +43,7 @@ impl Default for TokenEstimates {
 /// The query engine: conversation loop that sends messages, streams responses,
 /// dispatches tools, and continues until the assistant stops.
 pub struct Engine {
+    verification: Option<crate::managed::verification::ChatPlan>,
     provider: Box<dyn Provider>,
     tools: ToolRegistry,
     permissions: PermissionChecker,
@@ -401,6 +402,7 @@ impl Engine {
             fixed_context_overhead,
             last_compaction_notice: None,
             last_failure: None,
+            verification: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         }
     }
@@ -447,6 +449,7 @@ impl Engine {
             fixed_context_overhead,
             last_compaction_notice: None,
             last_failure: None,
+            verification: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         }
     }
@@ -779,6 +782,7 @@ impl Engine {
     }
 
     pub fn set_messages(&mut self, messages: Vec<Message>) {
+        self.verification = None;
         self.provider.reset_session();
         self.permissions.reset_session();
         self.tools.reset_session();
@@ -1512,12 +1516,30 @@ impl Engine {
     ) -> Result<()> {
         self.start_recording();
         self.begin_checkpoint();
-        let message = self.take_user_message(user_input);
-        let result = self.run_turn(message, tx, true, cancel).await;
+        let result = if let Some(plan) = self.verification.take() {
+            plan.execute(self, user_input, &tx, &cancel).await
+        } else {
+            let message = self.take_user_message(user_input);
+            self.run_turn(message, tx, true, cancel).await
+        };
         self.finish_recording();
         self.finish_checkpoint();
         self.fire_hook(&HookTrigger::OnTurnEnd).await;
         result
+    }
+
+    pub fn verify_command(&mut self, session: &str, arg: &str) -> Result<String> {
+        crate::managed::verification::command(&mut self.verification, session, arg)
+    }
+
+    pub(crate) async fn verified_round(
+        &mut self,
+        prompt: &str,
+        tx: mpsc::Sender<StreamEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let message = self.take_user_message(prompt);
+        self.run_turn(message, tx, true, cancel).await
     }
 
     /// The turn loop: chat -> tools -> chat -> ... until the assistant
@@ -2486,6 +2508,60 @@ impl Engine {
             }
         }
         crate::permissions::apply_hook_verdicts(tool_name, input, result, &verdicts)
+    }
+
+    pub(crate) async fn acceptance_check(
+        &mut self,
+        command: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+        chat: Option<&mpsc::Sender<StreamEvent>>,
+    ) -> Result<(crate::tools::ToolOutput, Option<i32>)> {
+        let input = serde_json::json!({"command":command,"timeout":120000});
+        match self.decide_permission("Bash", &input, false).await {
+            PermissionResult::Allow => {}
+            PermissionResult::Deny(reason) => anyhow::bail!("Denied: {reason}"),
+            PermissionResult::Ask { message, .. } => {
+                let tx = chat.context("Bash requires interactive approval")?;
+                self.fire_hook(&HookTrigger::OnPermissionRequest).await;
+                let (respond, rx) = oneshot::channel();
+                tx.send(StreamEvent::PermissionRequest {
+                    tool_name: "Bash".into(),
+                    summary: message,
+                    input: input.clone(),
+                    respond,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("Chat closed"))?;
+                let response = tokio::select! {
+                    _=cancel.cancelled()=>anyhow::bail!("Cancelled"),
+                    result=rx=>result?,
+                };
+                let response = if matches!(response, PermissionResponse::AlwaysAllow) {
+                    PermissionResponse::always_allow_for("Bash", &input)
+                } else {
+                    response
+                };
+                match response {
+                    PermissionResponse::Allow => {}
+                    PermissionResponse::AlwaysAllow => self.permissions.always_allow("Bash"),
+                    PermissionResponse::AlwaysAllowCommand(cmd) => {
+                        self.permissions.always_allow_command(&cmd)
+                    }
+                    PermissionResponse::AlwaysAllowCommandType(kind) => {
+                        self.permissions.always_allow_command_type(&kind)
+                    }
+                    _ => anyhow::bail!("Verification denied"),
+                }
+            }
+        }
+        self.fire_hook(&HookTrigger::OnToolStart).await;
+        anyhow::ensure!(
+            !cancel.is_cancelled() && !self.steering_pending(),
+            "Cancelled"
+        );
+        let result = self.tools.check_command(command, cancel.clone()).await;
+        self.fire_hook(&HookTrigger::OnToolComplete).await;
+        result
     }
 
     async fn execute_authorized_tool(
@@ -4168,6 +4244,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            verification: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 
@@ -4261,6 +4338,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            verification: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 
@@ -5887,6 +5965,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            verification: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 
@@ -5972,6 +6051,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            verification: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
 

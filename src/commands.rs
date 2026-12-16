@@ -86,6 +86,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         tui_only: false,
     },
     CommandSpec {
+        name: "/verify",
+        aliases: &[],
+        summary: "Check the next request, show last evidence, or disarm",
+        arg: Some("[plan.toml | off]"),
+        tui_only: false,
+    },
+    CommandSpec {
         name: "/diff",
         aliases: &[],
         summary: "Show the last turn's file changes",
@@ -232,6 +239,7 @@ pub enum AsyncCommand {
     Compact,
     Auto,
     Diff,
+    Verify(String),
     UndoTurn,
     Image(PathBuf),
     Resume(Option<String>),
@@ -284,6 +292,7 @@ pub fn parse_command(input: &str, surface: Surface) -> Option<CommandResult> {
             _ => "/voice is only available in the full-screen TUI (claux --tui).".to_string(),
         })),
         "/diff" => Some(CommandResult::Async(AsyncCommand::Diff)),
+        "/verify" => Some(CommandResult::Async(AsyncCommand::Verify(args.to_owned()))),
         "/undo-turn" => Some(CommandResult::Async(AsyncCommand::UndoTurn)),
         "/image" => {
             if args.is_empty() {
@@ -343,6 +352,7 @@ pub async fn execute_async(cmd: AsyncCommand, engine: &mut Engine) -> Result<Str
         }
         AsyncCommand::Jobs(args) => engine.jobs().command(&args),
         AsyncCommand::Diff => Ok(engine.last_turn_diff()),
+        AsyncCommand::Verify(_) => anyhow::bail!("Verification requires a chat session"),
         AsyncCommand::UndoTurn => engine.undo_last_turn(),
         AsyncCommand::Image(path) => {
             let image = crate::image_input::load_image(&path)?;

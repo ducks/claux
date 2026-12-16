@@ -188,10 +188,29 @@ impl Tool for BashTool {
             return jobs.start(self.sandbox.clone(), input, &cancel);
         }
 
-        let timeout_ms = params.timeout.unwrap_or(120_000).min(600_000);
+        self.foreground(
+            &params.command,
+            params.timeout.unwrap_or(120_000),
+            cancel,
+            progress,
+        )
+        .await
+        .map(|v| v.0)
+    }
+}
+
+impl BashTool {
+    pub(super) async fn foreground(
+        &self,
+        script: &str,
+        timeout_ms: u64,
+        cancel: CancellationToken,
+        progress: Option<tokio::sync::watch::Sender<String>>,
+    ) -> Result<(ToolOutput, Option<i32>)> {
+        let timeout_ms = timeout_ms.min(600_000);
         let timeout = Duration::from_millis(timeout_ms);
 
-        let mut inner = self.sandbox.command(&params.command)?;
+        let mut inner = self.sandbox.command(script)?;
         inner.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(unix)]
         inner.process_group(0);
@@ -206,11 +225,14 @@ impl Tool for BashTool {
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolOutput {
-                    sub_agent: None,
-                    content: format!("Failed to execute command: {e}"),
-                    is_error: true,
-                });
+                return Ok((
+                    ToolOutput {
+                        sub_agent: None,
+                        content: format!("Failed to execute command: {e}"),
+                        is_error: true,
+                    },
+                    None,
+                ));
             }
         };
         let process_group = child.id();
@@ -315,11 +337,18 @@ impl Tool for BashTool {
             is_error = true;
         }
 
-        Ok(ToolOutput {
-            sub_agent: None,
-            content,
-            is_error,
-        })
+        let code = match outcome {
+            Outcome::Finished(Ok(status)) => status.code(),
+            _ => None,
+        };
+        Ok((
+            ToolOutput {
+                sub_agent: None,
+                content,
+                is_error,
+            },
+            code,
+        ))
     }
 }
 
