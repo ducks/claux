@@ -183,7 +183,7 @@ impl ChatSettings {
     }
 }
 
-fn directory(session: &str) -> Result<PathBuf> {
+pub(crate) fn directory(session: &str) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
     Ok(dirs::data_local_dir()
         .context("Missing data directory")?
@@ -377,7 +377,8 @@ impl ChatPlan {
                 record["status"] = json!("superseded");
                 break;
             }
-            if let Some(prompt) = repair.filter(|_| !cancel.is_cancelled()) {
+            if let Some(prompt) = repair.filter(|_| !cancel.is_cancelled() && !engine.goal_paused())
+            {
                 let _ = tx
                     .send(StreamEvent::Notice(format!(
                         "Check failed. Repair attempt {} of {}.",
@@ -395,6 +396,7 @@ impl ChatPlan {
             }
         }
         record["attempts"] = json!(attempts);
+        engine.record_goal_verification(record["status"].as_str().unwrap_or("unavailable"));
         engine.finish_checkpoint();
         record["diff"] = json!(engine.last_turn_diff());
         write_json(&self.dir.join(format!("{id}.json")), &record)?;

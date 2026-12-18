@@ -1,3 +1,4 @@
+pub(crate) mod goal;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -43,6 +44,7 @@ impl Default for TokenEstimates {
 /// The query engine: conversation loop that sends messages, streams responses,
 /// dispatches tools, and continues until the assistant stops.
 pub struct Engine {
+    goal: Option<goal::Goal>,
     verification: crate::managed::verification::ChatSettings,
     provider: Box<dyn Provider>,
     tools: ToolRegistry,
@@ -402,6 +404,7 @@ impl Engine {
             fixed_context_overhead,
             last_compaction_notice: None,
             last_failure: None,
+            goal: None,
             verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         }
@@ -449,6 +452,7 @@ impl Engine {
             fixed_context_overhead,
             last_compaction_notice: None,
             last_failure: None,
+            goal: None,
             verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         }
@@ -786,6 +790,7 @@ impl Engine {
     }
 
     pub fn set_messages(&mut self, messages: Vec<Message>) {
+        self.goal = None;
         self.verification.reset();
         self.provider.reset_session();
         self.permissions.reset_session();
@@ -1520,12 +1525,25 @@ impl Engine {
     ) -> Result<()> {
         self.start_recording();
         self.begin_checkpoint();
+        let user_cancel = cancel.clone();
+        let resumed = if user_input == "/goal resume" {
+            self.goal.as_ref().map(goal::Goal::resume_prompt)
+        } else {
+            None
+        };
+        let user_input = resumed.as_deref().unwrap_or(user_input);
         let result = if let Some(plan) = self.verification.next.take() {
             plan.execute(self, user_input, &tx, &cancel).await
         } else {
             let message = self.take_user_message(user_input);
             self.run_turn(message, tx, true, cancel).await
         };
+        if let Some(mut goal) = self.goal.take() {
+            goal.finish(user_cancel.is_cancelled(), result.is_err());
+            if let Err(error) = goal.save() {
+                tracing::warn!("Cannot save chat goal: {error}");
+            }
+        }
         self.finish_recording();
         self.finish_checkpoint();
         self.fire_hook(&HookTrigger::OnTurnEnd).await;
@@ -1536,7 +1554,22 @@ impl Engine {
         &mut self.verification
     }
 
-    pub fn prepare_chat(&mut self, session: &str) -> Result<()> {
+    pub(crate) fn goal_paused(&self) -> bool {
+        self.goal.as_ref().is_some_and(|goal| goal.paused)
+    }
+
+    pub(crate) fn record_goal_verification(&mut self, status: &str) {
+        if let Some(goal) = &mut self.goal {
+            goal.verification(status);
+        }
+    }
+
+    pub fn prepare_chat(&mut self, session: &str, objective: &str) -> Result<()> {
+        self.goal = Some(if objective == "/goal resume" {
+            goal::Goal::resume(crate::managed::verification::directory(session)?.join("goal.json"))?
+        } else {
+            goal::Goal::new(session, objective)?
+        });
         self.verification.prepare(session);
         if self
             .tools
@@ -1619,6 +1652,9 @@ impl Engine {
             // Deliver any steering messages queued since the last API call,
             // and tell the UI they're now in the conversation.
             for text in self.inject_steering() {
+                if let Some(goal) = &mut self.goal {
+                    goal.steer(&text);
+                }
                 let _ = tx.send(StreamEvent::SteeringSent(text)).await;
             }
 
@@ -1640,6 +1676,12 @@ impl Engine {
             let mut effective_system_prompt = retry_prompt
                 .as_ref()
                 .map(|prompt| format!("{}\n\n{prompt}", self.system_prompt));
+            if self.goal.is_some() {
+                let prompt =
+                    effective_system_prompt.get_or_insert_with(|| self.system_prompt.clone());
+                prompt.push_str("\n\n");
+                prompt.push_str(goal::INSTRUCTIONS);
+            }
             if let Some(checks) = &self.verification.active_checks {
                 let prompt =
                     effective_system_prompt.get_or_insert_with(|| self.system_prompt.clone());
@@ -2151,15 +2193,50 @@ impl Engine {
             }
 
             if tool_uses.is_empty() {
+                if self.goal.is_some() && self.steering_pending() {
+                    continue;
+                }
+                if let Some(goal) = &mut self.goal {
+                    match goal.decide(rounds < self.max_rounds) {
+                        goal::Decision::Continue(prompt) => {
+                            if let Err(error) = goal.save() {
+                                tracing::warn!("Cannot save chat goal: {error}");
+                            }
+                            let _ = tx
+                                .send(StreamEvent::Notice(
+                                    "Continuing unfinished work. Use Ctrl+C to interrupt.".into(),
+                                ))
+                                .await;
+                            self.append_message(Message::user(&prompt));
+                            self.checkpoint_transcript();
+                            continue;
+                        }
+                        goal::Decision::Pause(reason) => {
+                            let _ = tx
+                                .send(StreamEvent::Notice(crate::utils::sanitize_terminal_text(
+                                    &format!("{reason} See /goal."),
+                                )))
+                                .await;
+                        }
+                        goal::Decision::Finish => {}
+                    }
+                }
                 let _ = tx.send(StreamEvent::Done).await;
                 break;
             }
 
             self.tools.prepare_task_report(tool_uses.len() == 1);
+            let trace_start = self.tool_trace.len();
             let (result_blocks, interrupted) = self
                 .execute_tool_batch(&tool_uses, &tx, interactive, &cancel)
                 .await;
             self.append_message(Message::tool_results(result_blocks));
+            if let Some(goal) = &mut self.goal {
+                goal.observe(&self.tool_trace[trace_start..]);
+                if let Err(error) = goal.save() {
+                    tracing::warn!("Cannot save chat goal: {error}");
+                }
+            }
             self.checkpoint_transcript();
 
             if interrupted {
@@ -4277,6 +4354,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            goal: None,
             verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
@@ -4371,6 +4449,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            goal: None,
             verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
@@ -5998,6 +6077,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            goal: None,
             verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };
@@ -6084,6 +6164,7 @@ mod tests {
             last_request_usage: None,
             last_compaction_notice: None,
             last_failure: None,
+            goal: None,
             verification: Default::default(),
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
         };

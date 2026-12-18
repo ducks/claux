@@ -63,6 +63,7 @@ impl Tool for TodoWriteTool {
         serde_json::json!({
             "type": "object",
             "properties": {
+                "blocker":{"type":"string","minLength":1,"maxLength":1000,"description":"Explain a concrete blocker or decision needed from the user. Stops automatic continuation."},
                 "todos": {
                     "description": "The updated todo list",
                     "type": "array",
@@ -114,8 +115,21 @@ impl Tool for TodoWriteTool {
         input: Value,
         _cancel: tokio_util::sync::CancellationToken,
     ) -> Result<ToolOutput> {
-        let todos: Vec<TodoItem> =
-            serde_json::from_value(input.get("todos").cloned().unwrap_or(Value::Array(vec![])))?;
+        let todos: Vec<TodoItem> = serde_json::from_value(input["todos"].clone())?;
+        anyhow::ensure!(
+            todos.len() <= 64
+                && input.to_string().len() <= 64 * 1024
+                && todos.iter().all(|s| !s.content.trim().is_empty()),
+            "Provide up to 64 nonempty steps within 64 KiB"
+        );
+        if let Some(blocker) = input.get("blocker") {
+            anyhow::ensure!(
+                blocker
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 1000),
+                "Provide a concrete blocker of up to 1000 characters"
+            );
+        }
 
         let old_todos = {
             let state = self.state.lock().unwrap();

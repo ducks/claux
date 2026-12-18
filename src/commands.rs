@@ -86,6 +86,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         tui_only: false,
     },
     CommandSpec {
+        name: "/goal",
+        aliases: &[],
+        summary: "Show the latest multi-step goal and remaining work",
+        arg: Some("[resume]"),
+        tui_only: false,
+    },
+    CommandSpec {
         name: "/verify",
         aliases: &[],
         summary: "Discover project checks, pin a plan, or show evidence",
@@ -240,6 +247,7 @@ pub enum AsyncCommand {
     Auto,
     Diff,
     Verify(String),
+    Goal,
     UndoTurn,
     Image(PathBuf),
     Resume(Option<String>),
@@ -293,6 +301,8 @@ pub fn parse_command(input: &str, surface: Surface) -> Option<CommandResult> {
         })),
         "/diff" => Some(CommandResult::Async(AsyncCommand::Diff)),
         "/verify" => Some(CommandResult::Async(AsyncCommand::Verify(args.to_owned()))),
+        "/goal" if trimmed == "/goal resume" => None,
+        "/goal" => Some(CommandResult::Async(AsyncCommand::Goal)),
         "/undo-turn" => Some(CommandResult::Async(AsyncCommand::UndoTurn)),
         "/image" => {
             if args.is_empty() {
@@ -353,6 +363,7 @@ pub async fn execute_async(cmd: AsyncCommand, engine: &mut Engine) -> Result<Str
         AsyncCommand::Jobs(args) => engine.jobs().command(&args),
         AsyncCommand::Diff => Ok(engine.last_turn_diff()),
         AsyncCommand::Verify(_) => anyhow::bail!("Verification requires a chat session"),
+        AsyncCommand::Goal => anyhow::bail!("Goals require a chat session"),
         AsyncCommand::UndoTurn => engine.undo_last_turn(),
         AsyncCommand::Image(path) => {
             let image = crate::image_input::load_image(&path)?;

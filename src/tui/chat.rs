@@ -843,6 +843,12 @@ async fn run_session(
                         return Ok(Action::Home);
                     }
                     CommandResult::Async(async_cmd) => match async_cmd {
+                        commands::AsyncCommand::Goal => {
+                            match crate::query::goal::show(session_id) {
+                                Ok(text) => app.add_message("system", &text),
+                                Err(error) => app.add_message("system", &error.to_string()),
+                            }
+                        }
                         commands::AsyncCommand::Verify(arg) => {
                             match engine.verify_command(session_id, &arg) {
                                 Ok(text) => app.add_message("system", &text),
@@ -930,7 +936,11 @@ async fn run_session(
             }
 
             // Regular message -- start streaming
-            engine.prepare_chat(session_id)?;
+            if let Err(error) = engine.prepare_chat(session_id, &trimmed) {
+                app.add_message("error", &format!("Chat: {error}"));
+                needs_redraw = true;
+                continue;
+            }
             app.add_message("user", &trimmed);
             app.mode = Mode::Streaming;
             app.stream_buffer.clear();
