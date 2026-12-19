@@ -342,6 +342,9 @@ pub struct Config {
     #[serde(default = "default_strip_agent_sockets")]
     pub strip_agent_sockets: bool,
 
+    #[serde(default)]
+    pub environment: crate::command_sandbox::Environment,
+
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     #[serde(default = "default_max_rounds")]
@@ -586,6 +589,7 @@ impl Default for Config {
             bash_filesystem_policy: BashFilesystemPolicy::default(),
             permissions: PermissionRulesConfig::default(),
             strip_agent_sockets: default_strip_agent_sockets(),
+            environment: Default::default(),
             max_tokens: default_max_tokens(),
             max_rounds: default_max_rounds(),
             auto_compact_threshold: default_auto_compact_threshold(),
@@ -957,6 +961,9 @@ impl Config {
 }
 
 fn apply_project_overrides(config: &mut Config, project: &toml::Value, trusted: bool) {
+    if let Some(env) = project.get("environment") {
+        config.environment.restrict(env, trusted);
+    }
     if trusted {
         if let Some(directory) = project
             .get("generated_mcp_dir")
@@ -1057,16 +1064,7 @@ fn apply_project_overrides(config: &mut Config, project: &toml::Value, trusted: 
         .get("strip_agent_sockets")
         .and_then(|value| value.as_bool())
     {
-        // Stripping is the tighter setting: any project may turn it on, but
-        // only a trusted project may hand agent sockets to its commands.
-        if strip || trusted {
-            config.strip_agent_sockets = strip;
-        } else {
-            tracing::warn!(
-                "Ignoring project strip_agent_sockets=false: it would loosen the global policy; \
-                 pass --trust-project or add this directory to trusted_projects"
-            );
-        }
+        config.strip_agent_sockets |= strip;
     }
     if let Some(policy) = project
         .get("bash_filesystem_policy")
@@ -1284,7 +1282,11 @@ name = "ollama"
         );
 
         apply_project_overrides(&mut config, &project, true);
-        assert!(!config.strip_agent_sockets, "trusted project may loosen");
+        assert!(
+            config.strip_agent_sockets,
+            "even trusted projects cannot enable sockets"
+        );
+        config.strip_agent_sockets = false;
 
         let project: toml::Value = toml::from_str("strip_agent_sockets = true").unwrap();
         apply_project_overrides(&mut config, &project, false);

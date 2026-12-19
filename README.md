@@ -36,6 +36,52 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 
 Background jobs retain the same Bash permissions, sandbox, and timeout (two minutes by default, at most ten minutes). Up to four jobs run concurrently; the latest 32 results are retained in memory, with up to 50 KB captured per output stream. Jobs share your working directory, so avoid conflicting writes. They survive turn cancellation but stop on session close, model switch, or normal application exit. They are not persistent services and cannot be resumed after restart. One-shot runs and sub-agents remain foreground-only. `/undo-turn` waits until jobs have stopped.
 
+## Secret filtering and authenticated requests
+
+Claux automatically filters literal values of environment variables outside
+the [child allowlist](#child-process-environment), even without a policy file.
+It skips non-UTF-8 values, values shorter than eight bytes after trimming,
+`localhost` and `127.0.0.1` to reduce false matches. Child inheritance is
+still restricted for these variables. Other matches can hide ordinary text.
+
+For explicit protection or authenticated requests, create `secrets.toml`
+beside the **global** Claux configuration file
+(`~/.config/claux/secrets.toml` on Linux). Keep this file under your control.
+Claux ignores project configuration and `--config` when locating it.
+Use environment variable names here and keep their values out of the file.
+
+```toml
+scrub_env = ["DATABASE_URL"]
+
+[requests.github_profile]
+env = "GITHUB_TOKEN"
+url = "https://api.github.com/user"
+```
+
+Start Claux with those variables set. In a trusted interactive workspace,
+ask “Use SecretFetch to read github_profile and tell me my login.”
+Check the destination and variable name in the permission prompt. Approving
+sends a GET with the bearer token and shares the filtered response with the
+model. Each request needs approval, even in bypass mode. Plan mode, one-shot
+runs, and external permission gates cannot authorize it. Claux accepts only
+the configured public HTTPS endpoint, rejects redirects, and limits requests
+to 30 seconds and responses to 128 KiB of UTF-8. Use a narrowly scoped token.
+
+Both lists override the allowlist, including in untrusted workspaces. You can
+name up to 64 distinct variables here. Missing or empty values disable the
+corresponding request. Set values must be 8–8192 bytes. Restart Claux after
+rotation. Claux strips these names from the standard sandbox child environment,
+replaces matching text with `[redacted]` in engine messages and tool output,
+and rejects model tool calls containing a protected value. Live command
+previews are suppressed while filtering is active.
+
+Filtering matches literal values. It cannot detect arbitrary credentials in
+`.env`, transformed values, fragments split across separate tool results,
+or secrets in images. It leaves original files and earlier exports intact.
+Keep credentials out of the workspace and shell history. A process with
+access to credential files or other ways to retrieve credentials can still
+use them. This feature runs inside Claux and provides no OS isolation.
+
 ## Automatic chat continuation
 
 In the REPL and TUI, ask for a change normally. For multi-step work Claux asks
@@ -817,18 +863,34 @@ tighten the global policy.
 
 ### Child process environment
 
-Bash commands, hooks, and MCP servers start with a copy of claux's environment
-that has provider credentials removed: every `api_key_env` named in the loaded
-configuration, plus any variable ending in `_API_KEY` or starting with
-`ANTHROPIC_`, `OPENAI_`, `OPENROUTER_`, `AI_GATEWAY_`, or `OPENCODE_`. Keys
-resolved with `api_key_cmd` never enter the environment at all.
+Bash, hooks, voice commands and MCP servers inherit only selected variables.
+This example shows the default global `config.toml` list on Unix. Windows
+also includes SystemRoot, COMSPEC, PATHEXT, TEMP, TMP and USERPROFILE.
 
-By default `SSH_AUTH_SOCK` and `DOCKER_HOST` are removed as well, so a command
-run by the model cannot use your SSH agent or reach a remote Docker daemon.
-This also means `git push` over an agent-held key and rootless or remote
-Docker do not work inside the Bash tool. Set `strip_agent_sockets = false` in
-the global config to keep those handles; a project `.claux.toml` may only
-turn stripping on unless the project is trusted.
+```toml
+[environment]
+allow = ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL", "PWD"]
+```
+
+Setting `allow` replaces the defaults. Only list values you are comfortable
+sharing with both tools and the model. Protocol fields and explicitly configured
+MCP server variables are supplied separately. Provider credential names,
+variables ending in `_API_KEY`, the protected provider prefixes and names
+from `secrets.toml` remain blocked from inheritance. To share `SSH_AUTH_SOCK`
+or `DOCKER_HOST`, also set the top-level `strip_agent_sockets = false` globally.
+
+In `.claux.toml`, `environment.allow` can only narrow the global list. A
+trusted project can ask for additional variables at interactive startup.
+
+```toml
+[environment]
+request = ["BUILD_TARGET"]
+```
+
+Each approval applies to child processes until Claux exits. Automatic text
+filtering still applies to the requested value. Noninteractive runs and
+detached workers ignore requests. Processes can read other data permitted by
+their filesystem policy, including user configuration under HOME.
 
 ### Voice mode
 

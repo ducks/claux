@@ -143,7 +143,7 @@ fn workspace_write_children_do_not_inherit_credentials_or_socket_handles() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "unset|unset|unset|retained"
+        "unset|unset|unset|"
     );
 }
 
@@ -266,6 +266,9 @@ fn model_authored_project_mcp_stays_contained_after_restart() {
         return;
     }
     let output = Command::new("python3")
+        // Cargo exports the repository path as CARGO_MANIFEST_DIR. The
+        // fixture embeds that same path in its scripted Write arguments.
+        .env_remove("CARGO_MANIFEST_DIR")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/examples/live-mcp/smoke.py"

@@ -406,7 +406,9 @@ async fn run_cmd_bounded(
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     const LIMIT: u64 = 16 * 1024;
-    let mut child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    crate::command_sandbox::sanitize_command_environment(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

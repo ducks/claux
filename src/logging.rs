@@ -54,6 +54,17 @@ pub fn writer() -> LogWriter {
 
 impl Write for LogWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if crate::secrets::current().enabled() {
+            let mut event = String::from_utf8_lossy(bytes).into_owned();
+            crate::secrets::current().scrub(&mut event);
+            let mut state = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+            if state.active {
+                state.write(event.as_bytes(), &mut io::stderr())?;
+            } else {
+                io::stderr().write_all(event.as_bytes())?;
+            }
+            return Ok(bytes.len());
+        }
         LOGS.lock()
             .unwrap_or_else(|e| e.into_inner())
             .write(bytes, &mut io::stderr())

@@ -167,9 +167,11 @@ impl ChatApp {
 
     pub fn add_message(&mut self, role: &str, content: &str) {
         self.messages_rev += 1;
+        let mut content = crate::utils::sanitize_terminal_text(content);
+        crate::secrets::current().scrub(&mut content);
         self.messages.push(ChatMessage::Text {
             role: crate::utils::sanitize_terminal_text(role),
-            content: crate::utils::sanitize_terminal_text(content),
+            content,
         });
     }
 

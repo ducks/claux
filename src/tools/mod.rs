@@ -11,6 +11,7 @@ mod mcp_manage;
 pub(crate) mod read;
 mod search_budget;
 mod search_filter;
+pub(crate) mod secret_fetch;
 pub(crate) mod task_report;
 pub(crate) mod todo;
 mod web_fetch;
@@ -128,9 +129,11 @@ impl ToolRegistry {
                 .any(|t| t.name() == "Bash" && t.mcp_server().is_none()),
             "Bash unavailable"
         );
-        bash::BashTool::new(self.command_sandbox.clone())
+        let (mut output, code) = bash::BashTool::new(self.command_sandbox.clone())
             .foreground(command, 120_000, cancel, None)
-            .await
+            .await?;
+        crate::secrets::current().scrub(&mut output.content);
+        Ok((output, code))
     }
     pub fn configure_managed_tasks(
         &mut self,

@@ -382,9 +382,11 @@ fn enqueue(dir: &Path, prompt: &str) -> Result<()> {
         inputs.len() < 256,
         "task reached 256 input receipts; create a new task"
     );
+    let mut prompt = prompt.to_owned();
+    crate::secrets::current().scrub(&mut prompt);
     inputs.push(Input {
         id: uuid::Uuid::new_v4().simple().to_string(),
-        prompt: prompt.into(),
+        prompt,
         phase: "queued".into(),
     });
     save_inbox(dir, &inputs)?;
@@ -566,6 +568,13 @@ pub(crate) fn model_task_cancel(id: &str) -> Result<Value> {
 }
 
 pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
+    // Task CLI entry points return before the interactive initialization.
+    if matches!(
+        command,
+        TaskCommand::Start { .. } | TaskCommand::Send { .. }
+    ) {
+        crate::secrets::load(&args.load_config()?)?;
+    }
     match command {
         TaskCommand::Start {
             acceptance,
@@ -600,6 +609,8 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                 let name = format!("claux-task/{id}");
                 let path = dir.join("worktree");
                 let output = Command::new("git")
+                    .env_clear()
+                    .envs(crate::command_sandbox::sanitized_environment())
                     .current_dir(&cwd)
                     .args(["worktree", "add", "-b", &name])
                     .arg(&path)
@@ -891,7 +902,12 @@ async fn work(dir: &Path) -> Result<()> {
         config.mcp_servers.clear();
     }
     crate::command_sandbox::configure_child_environment(
-        config.sensitive_environment_names(),
+        &config.environment,
+        false,
+        config
+            .sensitive_environment_names()
+            .into_iter()
+            .chain(crate::secrets::load(&config)?),
         config.strip_agent_sockets,
     );
     let resolved = config.resolve_binding(&task.binding)?;
