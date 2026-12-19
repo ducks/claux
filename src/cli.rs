@@ -159,6 +159,18 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 pub enum CliCommand {
+    /// Preview project migration from Claude Code or Codex
+    Migrate {
+        /// Serve read-only migration previews over MCP stdio
+        #[arg(long, conflicts_with = "apply")]
+        mcp: bool,
+        /// Create a new .claux.toml with the proposed restrictions
+        #[arg(long)]
+        apply: bool,
+        /// Project to inspect
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
     /// Install the latest stable release after verifying its checksum
     Update {
         /// Check for a newer release without installing it

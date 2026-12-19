@@ -36,6 +36,23 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 
 Background jobs retain the same Bash permissions, sandbox, and timeout (two minutes by default, at most ten minutes). Up to four jobs run concurrently; the latest 32 results are retained in memory, with up to 50 KB captured per output stream. Jobs share your working directory, so avoid conflicting writes. They survive turn cancellation but stop on session close, model switch, or normal application exit. They are not persistent services and cannot be resumed after restart. One-shot runs and sub-agents remain foreground-only. `/undo-turn` waits until jobs have stopped.
 
+## Migrate from another harness
+
+Run `claux migrate` in a project for a JSON preview and a proposed
+`.claux.toml` diff. To preview from another assistant, register a local
+stdio MCP server with executable `claux` and arguments
+`["migrate", "--mcp", "--project", "/absolute/project/path"]`.
+Ask the assistant to call `preview_migration` and explain skipped rules.
+The server has no write tool and accepts no client-supplied paths.
+
+Review the preview, then run `claux migrate --apply` locally in that project
+to create the file. It refuses to overwrite existing settings. The importer
+maps bare supported Claude Code deny and ask rules, Claude plan mode and
+Codex read-only mode. Review differences before relying on those restrictions.
+It checks project instruction files and MCP compatibility without copying
+credentials, commands, hooks or automatic approvals. Configure providers
+separately with `claux config init`.
+
 ## Secret filtering and authenticated requests
 
 Claux automatically filters literal values of environment variables outside
