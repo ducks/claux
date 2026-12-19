@@ -19,6 +19,7 @@ mod large_context_tests;
 mod lifecycle;
 mod logging;
 mod managed;
+mod migration;
 mod model;
 mod model_catalog;
 mod onboarding;
@@ -66,6 +67,15 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<std::process::ExitCode> {
     use std::process::ExitCode;
     let args = cli::Cli::parse();
+    if let Some(cli::CliCommand::Migrate {
+        mcp,
+        apply,
+        project,
+    }) = &args.command
+    {
+        migration::run(project, *mcp, *apply).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     if let Some(cli::CliCommand::SandboxExec {
         workspace,
@@ -213,7 +223,9 @@ async fn run() -> Result<std::process::ExitCode> {
                 .await?;
                 return Ok(ExitCode::SUCCESS);
             }
-            cli::CliCommand::SandboxExec { .. } | cli::CliCommand::SandboxProbe => {
+            cli::CliCommand::SandboxExec { .. }
+            | cli::CliCommand::SandboxProbe
+            | cli::CliCommand::Migrate { .. } => {
                 unreachable!("handled before logging")
             }
         }
