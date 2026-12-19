@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use super::{Tool, ToolOutput};
 
 mod html;
-mod policy;
+pub(super) mod policy;
 
 use html::strip_html;
 

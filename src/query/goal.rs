@@ -49,10 +49,12 @@ fn path(session: &str) -> Result<PathBuf> {
 
 impl Goal {
     pub fn new(session: &str, objective: &str) -> Result<Self> {
+        let mut objective = objective.to_owned();
+        crate::secrets::current().scrub(&mut objective);
         Ok(Self {
             path: path(session)?,
             workspace: std::env::current_dir()?,
-            objective: crate::utils::truncate_str(objective, 8192).into(),
+            objective: crate::utils::truncate_str(&objective, 8192).into(),
             state: "working".into(),
             ..Self::default()
         })

@@ -81,7 +81,11 @@ impl Job {
                     JobStatus::Running
                 },
                 self.started.elapsed(),
-                crate::utils::sanitize_terminal_text(&self.progress.borrow()),
+                if crate::secrets::current().enabled() {
+                    String::new()
+                } else {
+                    crate::utils::sanitize_terminal_text(&self.progress.borrow())
+                },
             ),
         };
         JobSnapshot {
@@ -158,6 +162,7 @@ impl JobManager {
                     content: format!("Bash failed: {error}"),
                     is_error: true,
                 });
+            crate::secrets::current().scrub(&mut output.content);
             output.content = crate::utils::sanitize_terminal_text(&output.content);
             *running.result.lock().expect("job result poisoned") =
                 Some((output, running.started.elapsed()));

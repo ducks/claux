@@ -680,7 +680,8 @@ impl Engine {
         self.cost.set_pricing_override(metadata.pricing);
     }
 
-    pub fn set_system_prompt(&mut self, prompt: String) {
+    pub fn set_system_prompt(&mut self, mut prompt: String) {
+        crate::secrets::current().scrub(&mut prompt);
         self.system_prompt_tokens = compact::count_tokens(&prompt);
         self.system_prompt = prompt;
     }
@@ -789,7 +790,10 @@ impl Engine {
         &mut self.messages
     }
 
-    pub fn set_messages(&mut self, messages: Vec<Message>) {
+    pub fn set_messages(&mut self, mut messages: Vec<Message>) {
+        for m in &mut messages {
+            crate::secrets::current().message(m);
+        }
         self.goal = None;
         self.verification.reset();
         self.provider.reset_session();
@@ -820,13 +824,17 @@ impl Engine {
         &self.archive
     }
 
-    pub fn set_archive(&mut self, archive: Vec<crate::session::ArchivedMessage>) {
+    pub fn set_archive(&mut self, mut archive: Vec<crate::session::ArchivedMessage>) {
+        for m in &mut archive {
+            crate::secrets::current().message(&mut m.message);
+        }
         if !archive.is_empty() {
             self.archive = archive;
         }
     }
 
-    fn append_message(&mut self, message: Message) {
+    fn append_message(&mut self, mut message: Message) {
+        crate::secrets::current().message(&mut message);
         self.archive
             .push(crate::session::ArchivedMessage::new(message.clone()));
         self.messages.push(message);
@@ -1321,7 +1329,10 @@ impl Engine {
     /// Replacing history invalidates provider state indexed into the previous
     /// message vector (notably OpenAI Responses' `previous_response_id`
     /// cursor). Failed summaries preserve history; the next request resends it.
-    fn commit_compacted_messages(&mut self, messages: Vec<Message>) {
+    fn commit_compacted_messages(&mut self, mut messages: Vec<Message>) {
+        for m in &mut messages {
+            crate::secrets::current().message(m);
+        }
         self.messages = messages;
         *self.token_prefix.get_mut().expect("token cache poisoned") = TokenEstimates::default();
         self.provider.reset_session();
@@ -1651,7 +1662,8 @@ impl Engine {
         loop {
             // Deliver any steering messages queued since the last API call,
             // and tell the UI they're now in the conversation.
-            for text in self.inject_steering() {
+            for mut text in self.inject_steering() {
+                crate::secrets::current().scrub(&mut text);
                 if let Some(goal) = &mut self.goal {
                     goal.steer(&text);
                 }
@@ -1663,7 +1675,12 @@ impl Engine {
                 return Ok(());
             }
 
-            let tool_defs = self.tools.definitions();
+            let mut tool_defs = self.tools.definitions();
+            let secrets = crate::secrets::current();
+            for tool in &mut tool_defs {
+                secrets.scrub(&mut tool.description);
+                secrets.json(&mut tool.input_schema);
+            }
             if rounds >= self.max_rounds {
                 let failure = ApiFailure::other(format!(
                     "Turn stopped at the configured limit of {} model rounds",
@@ -1702,6 +1719,9 @@ impl Engine {
                 let prompt =
                     effective_system_prompt.get_or_insert_with(|| self.system_prompt.clone());
                 prompt.push_str(&format!("\n\nSession background jobs:\n{states}\nUse Jobs to inspect output before reporting results. Do not start another job merely to check on an existing job."));
+            }
+            if let Some(prompt) = &mut effective_system_prompt {
+                secrets.scrub(prompt);
             }
             let extra_tokens = effective_system_prompt
                 .as_deref()
@@ -1854,6 +1874,7 @@ impl Engine {
             };
 
             let mut text_buf = String::new();
+            let mut pending_text = String::new();
             let mut reasoning_text = String::new();
             let mut reasoning_details = Vec::new();
             let mut tool_uses: Vec<(String, String, serde_json::Value)> = Vec::new();
@@ -1900,6 +1921,14 @@ impl Engine {
                 };
                 match event {
                     ApiEvent::Text(t) => {
+                        let t = if secrets.enabled() {
+                            secrets.delta(&mut pending_text, &t)
+                        } else {
+                            t
+                        };
+                        if t.is_empty() {
+                            continue;
+                        }
                         let _ = tx.send(StreamEvent::Text(t.clone())).await;
                         text_buf.push_str(&t);
                     }
@@ -1910,7 +1939,21 @@ impl Engine {
                         }
                         reasoning_details.extend(details);
                     }
-                    ApiEvent::ToolUse { id, name, input } => {
+                    ApiEvent::ToolUse {
+                        mut id,
+                        mut name,
+                        mut input,
+                    } => {
+                        if secrets.enabled() {
+                            secrets.scrub(&mut id);
+                            secrets.scrub(&mut name);
+                            let mut safe = input.clone();
+                            secrets.json(&mut safe);
+                            if safe != input {
+                                // Never silently run a modified command or file edit.
+                                input = serde_json::json!({"claux_blocked_secret":true});
+                            }
+                        }
                         self.fire_hook(&HookTrigger::OnToolStart).await;
                         let summary = self.tools.summarize(&name, &input);
                         let _ = tx
@@ -1945,7 +1988,13 @@ impl Engine {
                             .send(StreamEvent::ContextUsage(self.context_usage()))
                             .await;
                     }
-                    ApiEvent::Done => break,
+                    ApiEvent::Done => {
+                        if !pending_text.is_empty() {
+                            text_buf.push_str(&pending_text);
+                            let _ = tx.send(StreamEvent::Text(pending_text)).await;
+                        }
+                        break;
+                    }
                     ApiEvent::Error(failure) => {
                         // Every arm below recovers by reissuing the request.
                         // None of them are safe once the attempt has committed
@@ -2465,7 +2514,13 @@ impl Engine {
                     is_error: true,
                 },
                 PermissionResult::Ask { message, diff } => {
-                    if !interactive {
+                    if !interactive && name == "SecretFetch" {
+                        crate::tools::ToolOutput {
+                            sub_agent: None,
+                            content:"Permission denied: SecretFetch needs interactive approval for each request.".into(),
+                            is_error:true,
+                        }
+                    } else if !interactive {
                         // One-shot mode has no prompt to ask the user, so a
                         // tool requiring confirmation must be denied rather
                         // than silently auto-allowed.
@@ -2498,6 +2553,7 @@ impl Engine {
         for (idx, (id, name, input)) in tool_uses.iter().enumerate() {
             let timed = outputs[idx].take().expect("every tool got an output");
             let mut output = timed.output;
+            crate::secrets::current().scrub(&mut output.content);
             if let Some(report) = output.sub_agent.as_mut() {
                 report.parent_tool_use_id = id.clone();
                 self.cost.merge(&report.cost);
@@ -2548,9 +2604,25 @@ impl Engine {
         input: &serde_json::Value,
         is_read_only: bool,
     ) -> PermissionResult {
-        let result = self
+        if crate::secrets::current().enabled() && input["claux_blocked_secret"] == true {
+            return PermissionResult::Deny("Tool arguments contain a protected credential".into());
+        }
+        let mut result = self
             .decide_base_permission(tool_name, input, is_read_only)
             .await;
+        if tool_name == "SecretFetch" && !matches!(result, PermissionResult::Deny(_)) {
+            if self.permission_gate.is_some()
+                || self.permissions.mode() == crate::permissions::PermissionMode::Plan
+            {
+                return PermissionResult::Deny(
+                    "Authenticated requests require interactive approval outside plan mode".into(),
+                );
+            }
+            result = PermissionResult::Ask {
+                message: self.tools.summarize(tool_name, input),
+                diff: None,
+            };
+        }
         let Some(gate) = &self.permission_gate else {
             return result;
         };
@@ -2693,7 +2765,7 @@ impl Engine {
             _ = cancel.cancelled() => Err(anyhow::anyhow!(Self::INTERRUPTED_BY_USER)),
             result = self.tools.manage_mcp_from_model(input.clone()) => result,
         };
-        let output = match result {
+        let mut output = match result {
             Ok((content, changed)) => {
                 self.refresh_mcp_context(changed);
                 crate::tools::ToolOutput {
@@ -2708,6 +2780,7 @@ impl Engine {
                 sub_agent: None,
             },
         };
+        crate::secrets::current().scrub(&mut output.content);
         let _ = tx
             .send(StreamEvent::ToolFinished {
                 index,
@@ -2731,11 +2804,11 @@ impl Engine {
         let execution = self.execute_tool_steerable(name, input.clone(), cancel, progress);
         tokio::pin!(execution);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
-        let output = loop {
+        let mut output = loop {
             tokio::select! {
                 output = &mut execution => break output,
                 _ = tick.tick() => {
-                    if updates.has_changed().unwrap_or(false) {
+                    if !crate::secrets::current().enabled() && updates.has_changed().unwrap_or(false) {
                         let content = updates.borrow_and_update().clone();
                         // Previews are replaceable, never backpressure execution.
                         let _ = tx.try_send(StreamEvent::ToolOutput { index, content });
@@ -2743,6 +2816,7 @@ impl Engine {
                 }
             }
         };
+        crate::secrets::current().scrub(&mut output.content);
         let _ = tx
             .send(StreamEvent::ToolFinished {
                 index,
@@ -2798,6 +2872,10 @@ impl Engine {
         };
 
         match response {
+            Ok(PermissionResponse::AlwaysAllow) if name == "SecretFetch" => {
+                self.execute_authorized_tool(index, name, input, tx, cancel)
+                    .await
+            }
             Ok(PermissionResponse::Allow) => {
                 self.execute_authorized_tool(index, name, input, tx, cancel)
                     .await

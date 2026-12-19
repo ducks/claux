@@ -204,6 +204,9 @@ impl PermissionResponse {
     }
 
     pub fn always_allow_label(tool_name: &str, input: &serde_json::Value) -> String {
+        if tool_name == "SecretFetch" {
+            return "(a)pprove once only".to_string();
+        }
         if tool_name != "Bash" {
             return "(a)lways allow this tool".to_string();
         }

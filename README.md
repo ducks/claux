@@ -36,6 +36,45 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 
 Background jobs retain the same Bash permissions, sandbox, and timeout (two minutes by default, at most ten minutes). Up to four jobs run concurrently; the latest 32 results are retained in memory, with up to 50 KB captured per output stream. Jobs share your working directory, so avoid conflicting writes. They survive turn cancellation but stop on session close, model switch, or normal application exit. They are not persistent services and cannot be resumed after restart. One-shot runs and sub-agents remain foreground-only. `/undo-turn` waits until jobs have stopped.
 
+## Secret filtering and authenticated requests
+
+Create `secrets.toml` beside the **global** Claux configuration file
+(`~/.config/claux/secrets.toml` on Linux). Keep this file under your control.
+Claux ignores project configuration and `--config` when locating it.
+Use environment variable names here and keep their values out of the file.
+
+```toml
+scrub_env = ["DATABASE_URL"]
+
+[requests.github_profile]
+env = "GITHUB_TOKEN"
+url = "https://api.github.com/user"
+```
+
+Start Claux with those variables set. In a trusted interactive workspace,
+ask “Use SecretFetch to read github_profile and tell me my login.”
+Check the destination and variable name in the permission prompt. Approving
+sends a GET with the bearer token and shares the filtered response with the
+model. Each request needs approval, even in bypass mode. Plan mode, one-shot
+runs, and external permission gates cannot authorize it. Claux accepts only
+the configured public HTTPS endpoint, rejects redirects, and limits requests
+to 30 seconds and responses to 128 KiB of UTF-8. Use a narrowly scoped token.
+
+Both lists enable filtering, including in untrusted workspaces. Claux reads
+up to 64 distinct variables at startup. Missing or empty values disable the
+corresponding request. Set values must be 8–8192 bytes. Restart Claux after
+rotation. Claux strips these names from the standard sandbox child environment,
+replaces matching text with `[redacted]` in engine messages and tool output,
+and rejects model tool calls containing a protected value. Live command
+previews are suppressed while filtering is active.
+
+Filtering matches literal values. It cannot detect arbitrary credentials in
+`.env`, transformed values, fragments split across separate tool results,
+or secrets in images. It leaves original files and earlier exports intact.
+Keep credentials out of the workspace and shell history. A process with
+access to credential files or other ways to retrieve credentials can still
+use them. This feature runs inside Claux and provides no OS isolation.
+
 ## Automatic chat continuation
 
 In the REPL and TUI, ask for a change normally. For multi-step work Claux asks

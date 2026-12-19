@@ -284,11 +284,12 @@ fn parse_retry_after(value: &str) -> Option<std::time::Duration> {
 }
 
 pub(super) fn redact_credentials(message: &str, secret: &str) -> String {
-    let message = if secret.is_empty() {
+    let mut message = if secret.is_empty() {
         message.to_string()
     } else {
         message.replace(secret, "[redacted]")
     };
+    crate::secrets::current().scrub(&mut message);
     message
         .lines()
         .map(|line| {

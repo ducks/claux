@@ -30,6 +30,7 @@ mod providers;
 mod query;
 mod repl;
 mod sandbox;
+mod secrets;
 mod session;
 mod shutdown;
 mod terminal_input;
@@ -215,7 +216,10 @@ async fn run() -> Result<std::process::ExitCode> {
     // Load config (global + project)
     let mut config = args.load_config()?;
     command_sandbox::configure_child_environment(
-        config.sensitive_environment_names(),
+        config
+            .sensitive_environment_names()
+            .into_iter()
+            .chain(secrets::load()?),
         config.strip_agent_sockets,
     );
     if let Some(ref mode) = args.permission_mode {
@@ -580,6 +584,14 @@ async fn build_engine(
         command_sandbox.clone(),
     );
     tool_registry.configure_managed_tasks(config, resolved)?;
+    if config.is_project_trusted()
+        && !config.managed_read_only
+        && !secrets::current().requests.is_empty()
+    {
+        tool_registry.add_tools(vec![Box::new(tools::secret_fetch::SecretFetch(
+            secrets::current(),
+        ))])?;
+    }
     tool_registry.add_tools(bootstrap::connect_mcp_tools(config, &command_sandbox).await)?;
     if !config.managed_read_only {
         tool_registry.configure_live_mcp(config);
