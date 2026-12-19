@@ -573,7 +573,7 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
         command,
         TaskCommand::Start { .. } | TaskCommand::Send { .. }
     ) {
-        crate::secrets::load()?;
+        crate::secrets::load(&args.load_config()?)?;
     }
     match command {
         TaskCommand::Start {
@@ -609,6 +609,8 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                 let name = format!("claux-task/{id}");
                 let path = dir.join("worktree");
                 let output = Command::new("git")
+                    .env_clear()
+                    .envs(crate::command_sandbox::sanitized_environment())
                     .current_dir(&cwd)
                     .args(["worktree", "add", "-b", &name])
                     .arg(&path)
@@ -900,10 +902,12 @@ async fn work(dir: &Path) -> Result<()> {
         config.mcp_servers.clear();
     }
     crate::command_sandbox::configure_child_environment(
+        &config.environment,
+        false,
         config
             .sensitive_environment_names()
             .into_iter()
-            .chain(crate::secrets::load()?),
+            .chain(crate::secrets::load(&config)?),
         config.strip_agent_sockets,
     );
     let resolved = config.resolve_binding(&task.binding)?;

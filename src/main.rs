@@ -67,8 +67,14 @@ async fn run() -> Result<std::process::ExitCode> {
     use std::process::ExitCode;
     let args = cli::Cli::parse();
 
-    if let Some(cli::CliCommand::SandboxExec { workspace, command }) = &args.command {
-        return command_sandbox::run_helper(workspace, command).map(|()| ExitCode::SUCCESS);
+    if let Some(cli::CliCommand::SandboxExec {
+        workspace,
+        command,
+        inherit_env,
+    }) = &args.command
+    {
+        return command_sandbox::run_helper(workspace, command, inherit_env)
+            .map(|()| ExitCode::SUCCESS);
     }
     if matches!(args.command, Some(cli::CliCommand::SandboxProbe)) {
         return command_sandbox::run_probe().map(|()| ExitCode::SUCCESS);
@@ -216,10 +222,12 @@ async fn run() -> Result<std::process::ExitCode> {
     // Load config (global + project)
     let mut config = args.load_config()?;
     command_sandbox::configure_child_environment(
+        &config.environment,
+        args.prompt.is_none(),
         config
             .sensitive_environment_names()
             .into_iter()
-            .chain(secrets::load()?),
+            .chain(secrets::load(&config)?),
         config.strip_agent_sockets,
     );
     if let Some(ref mode) = args.permission_mode {

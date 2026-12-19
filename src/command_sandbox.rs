@@ -15,6 +15,75 @@ use std::process::Stdio;
 use std::sync::RwLock;
 use tokio::process::Command;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Environment {
+    pub allow: HashSet<String>,
+    #[serde(skip)]
+    requests: Vec<String>,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        let allow = [
+            "PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL", "PWD",
+        ]
+        .into_iter()
+        .chain(if cfg!(windows) {
+            vec![
+                "SystemRoot",
+                "COMSPEC",
+                "PATHEXT",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+            ]
+        } else {
+            vec![]
+        })
+        .map(String::from)
+        .collect();
+        Self {
+            allow,
+            requests: vec![],
+        }
+    }
+}
+
+impl Environment {
+    pub fn restrict(&mut self, project: &toml::Value, trusted: bool) {
+        if let Some(limit) = project.get("allow") {
+            self.allow.retain(|name| {
+                limit
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+            });
+        }
+        if trusted {
+            self.requests = project
+                .get("request")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 100
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                .take(32)
+                .map(String::from)
+                .collect();
+        }
+    }
+    fn permits(&self, name: &OsStr) -> bool {
+        name.to_str().is_some_and(|n| {
+            self.allow.contains(n)
+                || cfg!(windows) && self.allow.iter().any(|a| a.eq_ignore_ascii_case(n))
+        })
+    }
+}
+
 /// Process-wide policy for the environment handed to agent-spawned children.
 ///
 /// Provider credentials are intentionally kept in claux's process only;
@@ -24,6 +93,7 @@ use tokio::process::Command;
 /// custom variable names are protected too.
 #[derive(Clone, Debug)]
 struct ChildEnvironmentPolicy {
+    environment: Environment,
     extra_names: HashSet<String>,
     strip_agent_sockets: bool,
 }
@@ -31,6 +101,7 @@ struct ChildEnvironmentPolicy {
 impl Default for ChildEnvironmentPolicy {
     fn default() -> Self {
         Self {
+            environment: Environment::default(),
             extra_names: HashSet::new(),
             strip_agent_sockets: true,
         }
@@ -52,10 +123,14 @@ fn child_environment_policy() -> ChildEnvironmentPolicy {
 ///
 /// Call once after configuration is resolved; later calls replace the policy.
 pub fn configure_child_environment(
+    environment: &Environment,
+    interactive: bool,
     sensitive_names: impl IntoIterator<Item = String>,
     strip_agent_sockets: bool,
 ) {
-    let policy = ChildEnvironmentPolicy {
+    use std::io::{IsTerminal, Write};
+    let mut policy = ChildEnvironmentPolicy {
+        environment: environment.clone(),
         extra_names: sensitive_names
             .into_iter()
             .filter(|name| !name.trim().is_empty())
@@ -63,6 +138,24 @@ pub fn configure_child_environment(
             .collect(),
         strip_agent_sockets,
     };
+    if interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        for name in &environment.requests {
+            if environment.permits(OsStr::new(name))
+                || is_sensitive_environment_name_with(OsStr::new(name), &policy)
+                || std::env::var_os(name).is_none()
+            {
+                continue;
+            }
+            eprint!("Project requests {name} for all child commands, hooks and MCP servers until Claux exits. They can disclose its value. Allow? [y/N] ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_ok()
+                && matches!(answer.trim(), "y" | "Y" | "yes")
+            {
+                policy.environment.allow.insert(name.clone());
+            }
+        }
+    }
     *CHILD_ENVIRONMENT_POLICY
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(policy);
@@ -85,9 +178,30 @@ fn is_sensitive_environment_name_with(name: &OsStr, policy: &ChildEnvironmentPol
         || name.starts_with("OPENCODE_")
 }
 
-fn sanitized_environment() -> impl Iterator<Item = (OsString, OsString)> {
+pub(crate) fn visible_names(
+    config: &crate::config::Config,
+    names: &[String],
+) -> impl Fn(&OsStr) -> bool {
+    let policy = ChildEnvironmentPolicy {
+        environment: config.environment.clone(),
+        extra_names: config
+            .sensitive_environment_names()
+            .iter()
+            .chain(names)
+            .map(|n| n.to_ascii_uppercase())
+            .collect(),
+        strip_agent_sockets: config.strip_agent_sockets,
+    };
+    move |name| {
+        policy.environment.permits(name) && !is_sensitive_environment_name_with(name, &policy)
+    }
+}
+
+pub(crate) fn sanitized_environment() -> impl Iterator<Item = (OsString, OsString)> {
     let policy = child_environment_policy();
-    std::env::vars_os().filter(move |(name, _)| !is_sensitive_environment_name_with(name, &policy))
+    std::env::vars_os().filter(move |(name, _)| {
+        policy.environment.permits(name) && !is_sensitive_environment_name_with(name, &policy)
+    })
 }
 
 /// Replace a child command's inherited environment with a credential-free
@@ -224,8 +338,18 @@ impl CommandSandbox {
                 std::env::current_exe().context("could not locate the claux executable")?;
             let mut command = Command::new(executable);
             sanitize_command_environment(&mut command);
+            command.arg("__sandbox-exec");
+            // Only names cross the command line. The values were filtered
+            // above and the helper clears its environment again before exec.
+            let names: Vec<_> = command
+                .as_std()
+                .get_envs()
+                .filter_map(|(n, v)| v.map(|_| n.to_owned()))
+                .collect();
+            for name in names {
+                command.arg("--inherit-env").arg(name);
+            }
             command
-                .arg("__sandbox-exec")
                 .arg("--workspace")
                 .arg(&self.workspace_root)
                 .arg("--command")
@@ -239,7 +363,7 @@ impl CommandSandbox {
         Ok(command)
     }
 
-    fn uses_workspace_write(&self) -> bool {
+    pub(crate) fn uses_workspace_write(&self) -> bool {
         match self.effective_policy {
             BashFilesystemPolicy::WorkspaceWrite => true,
             BashFilesystemPolicy::Auto => {
@@ -377,12 +501,21 @@ fn landlock_availability() -> LandlockAvailability {
 }
 
 #[cfg(target_os = "linux")]
-pub fn run_helper(workspace_root: &Path, shell_command: &str) -> Result<()> {
+pub fn run_helper(
+    workspace_root: &Path,
+    shell_command: &str,
+    inherit_env: &[String],
+) -> Result<()> {
     apply_landlock(workspace_root)?;
 
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new("sh");
     sanitize_std_command_environment(&mut command);
+    for name in inherit_env {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     let error = command.arg("-c").arg(shell_command).exec();
     Err(error).context("could not execute sandboxed shell command")
 }
@@ -393,7 +526,11 @@ pub fn run_probe() -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run_helper(_workspace_root: &Path, _shell_command: &str) -> Result<()> {
+pub fn run_helper(
+    _workspace_root: &Path,
+    _shell_command: &str,
+    _inherit_env: &[String],
+) -> Result<()> {
     bail!("bash workspace-write sandboxing is currently only supported on Linux")
 }
 
@@ -551,6 +688,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_cannot_silently_expand_allowlist() {
+        let project: toml::Value =
+            toml::from_str("allow=['PATH','SURPRISE']\nrequest=['EXTRA','bad\\nname']").unwrap();
+        for trusted in [false, true] {
+            let mut env = Environment::default();
+            env.restrict(&project, trusted);
+            assert_eq!(env.allow, HashSet::from(["PATH".into()]));
+            if trusted {
+                assert_eq!(env.requests, ["EXTRA"]);
+            } else {
+                assert!(env.requests.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn explicit_protection_beats_public_names() {
+        let mut config = crate::config::Config::default();
+        config.environment.allow.extend([
+            "OPENAI_API_KEY".into(),
+            "PROTECTED".into(),
+            "PUBLIC".into(),
+        ]);
+        let visible = visible_names(&config, &["PROTECTED".into()]);
+        for name in ["OPENAI_API_KEY", "PROTECTED", "UNKNOWN"] {
+            assert!(!visible(OsStr::new(name)));
+        }
+        assert!(visible(OsStr::new("PUBLIC")));
+    }
+    #[test]
     fn sensitive_environment_names_are_filtered() {
         let policy = ChildEnvironmentPolicy::default();
         let sensitive = |name: &str| is_sensitive_environment_name_with(OsStr::new(name), &policy);
@@ -566,6 +732,7 @@ mod tests {
     fn configured_credential_names_are_filtered_regardless_of_pattern() {
         // Names are stored uppercased (see `configure_child_environment`).
         let policy = ChildEnvironmentPolicy {
+            environment: Environment::default(),
             extra_names: ["MY_GATEWAY_TOKEN".to_string()].into_iter().collect(),
             strip_agent_sockets: true,
         };
@@ -585,19 +752,25 @@ mod tests {
 
     #[test]
     fn configure_child_environment_normalizes_and_applies_names() {
-        configure_child_environment(vec!["my_gateway_token".to_string(), "  ".to_string()], true);
+        configure_child_environment(
+            &Environment::default(),
+            false,
+            vec!["my_gateway_token".to_string(), "  ".to_string()],
+            true,
+        );
         let policy = child_environment_policy();
         let sensitive = |name: &str| is_sensitive_environment_name_with(OsStr::new(name), &policy);
         assert!(sensitive("MY_GATEWAY_TOKEN"));
         assert!(sensitive("my_gateway_token"));
         assert!(!sensitive("CLAUX_TEST_NORMAL"));
         // Reset so other tests observe defaults.
-        configure_child_environment(Vec::<String>::new(), true);
+        configure_child_environment(&Environment::default(), false, Vec::<String>::new(), true);
     }
 
     #[test]
     fn agent_socket_stripping_can_be_disabled_without_exposing_credentials() {
         let policy = ChildEnvironmentPolicy {
+            environment: Environment::default(),
             extra_names: HashSet::new(),
             strip_agent_sockets: false,
         };
@@ -728,10 +901,24 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(arguments[0], "__sandbox-exec");
-        assert_eq!(arguments[1], "--workspace");
-        assert_eq!(arguments[2], workspace.path().to_string_lossy());
-        assert_eq!(arguments[3], "--command");
-        assert_eq!(arguments[4], "echo hello");
+        let names = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(n, v)| v.map(|_| n.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>();
+        let mut args = arguments[1..].iter();
+        for name in names {
+            assert_eq!(args.next().unwrap(), "--inherit-env");
+            assert_eq!(args.next().unwrap(), &name);
+        }
+        assert_eq!(args.next().unwrap(), "--workspace");
+        assert_eq!(
+            args.next().unwrap(),
+            workspace.path().to_string_lossy().as_ref()
+        );
+        assert_eq!(args.next().unwrap(), "--command");
+        assert_eq!(args.next().unwrap(), "echo hello");
+        assert!(args.next().is_none());
     }
 
     #[cfg(target_os = "linux")]

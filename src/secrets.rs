@@ -22,6 +22,7 @@ pub(crate) struct Endpoint {
 
 #[derive(Default)]
 pub(crate) struct Secrets {
+    protected_names: Vec<String>,
     values: BTreeMap<String, String>,
     pub requests: BTreeMap<String, Endpoint>,
     patterns: Vec<String>,
@@ -36,21 +37,38 @@ pub(crate) fn current() -> &'static Secrets {
         .unwrap_or_else(|| EMPTY.get_or_init(Secrets::default))
 }
 
-pub(crate) fn load() -> Result<Vec<String>> {
-    let path = crate::config::Config::global_path().with_file_name("secrets.toml");
-    if !path.is_absolute() {
-        return Ok(vec![]);
+pub(crate) fn load(config: &crate::config::Config) -> Result<Vec<String>> {
+    // A detached worker can run multiple queued inputs in the same process.
+    // Reuse the startup snapshot, including names whose values were absent.
+    if let Some(loaded) = SECRETS.get() {
+        return Ok(loaded.protected_names.clone());
     }
+    let path = crate::config::Config::global_path().with_file_name("secrets.toml");
     use std::io::Read;
     let mut raw = String::new();
-    match std::fs::File::open(path) {
-        Ok(file) => {
-            file.take(65537).read_to_string(&mut raw)?;
+    if path.is_absolute() {
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                file.take(65537).read_to_string(&mut raw)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => anyhow::bail!("Cannot read user secrets.toml"),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(_) => anyhow::bail!("Cannot read user secrets.toml"),
-    };
-    let (secrets, names) = Secrets::parse(&raw, |name| std::env::var(name).ok())?;
+    }
+    let (mut secrets, names) = Secrets::parse(&raw, |name| std::env::var(name).ok())?;
+    let visible = crate::command_sandbox::visible_names(config, &names);
+    for (name, value) in std::env::vars_os() {
+        if !visible(&name) {
+            if let Ok(value) = value.into_string() {
+                secrets.register_automatic(value);
+            }
+        }
+    }
+    secrets
+        .patterns
+        .sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    secrets.patterns.dedup();
+    secrets.protected_names = names.clone();
     SECRETS
         .set(secrets)
         .map_err(|_| anyhow::anyhow!("Secrets policy already loaded"))?;
@@ -58,6 +76,15 @@ pub(crate) fn load() -> Result<Vec<String>> {
 }
 
 impl Secrets {
+    fn register_automatic(&mut self, value: String) {
+        if value.trim().len() < 8
+            || value.eq_ignore_ascii_case("localhost")
+            || value.trim() == "127.0.0.1"
+        {
+            return;
+        }
+        self.patterns.push(value);
+    }
     pub(crate) fn parse(
         raw: &str,
         lookup: impl Fn(&str) -> Option<String>,
@@ -213,6 +240,16 @@ impl Secrets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_patterns_skip_common_and_short_values() {
+        let mut secrets = Secrets::default();
+        for v in ["1", "true", "localhost", "127.0.0.1", "private-example"] {
+            secrets.register_automatic(v.into());
+        }
+        let mut text = "true localhost 127.0.0.1 private-example".to_string();
+        secrets.scrub(&mut text);
+        assert_eq!(text, "true localhost 127.0.0.1 [redacted]");
+    }
     #[test]
     fn masks_nested_values_and_exposes_only_available_aliases() {
         let (policy,names)=Secrets::parse("scrub_env=['OTHER']\n[requests.status]\nenv='TOKEN'\nurl='https://example.com/status'\n[requests.missing]\nenv='ABSENT'\nurl='https://example.com/'",|n|(n=="TOKEN").then(||"fake-secret-123".to_owned())).unwrap();

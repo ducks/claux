@@ -223,6 +223,8 @@ pub enum CliCommand {
     #[command(name = "__sandbox-exec", hide = true)]
     SandboxExec {
         #[arg(long)]
+        inherit_env: Vec<String>,
+        #[arg(long)]
         workspace: PathBuf,
         #[arg(long)]
         command: String,

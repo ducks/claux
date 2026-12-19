@@ -395,6 +395,11 @@ async fn connect_server_inner(
         command.args(&config.args);
         command
     };
+    if sandbox.is_some_and(|s| s.uses_workspace_write()) {
+        for name in config.env.keys() {
+            command.arg("--inherit-env").arg(name);
+        }
+    }
     command.envs(&config.env);
     let transport = TokioChildProcess::new(command)
         .map_err(|e| anyhow::anyhow!("Failed to start MCP server '{}': {e}", config.name))?;

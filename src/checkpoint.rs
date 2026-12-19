@@ -237,6 +237,8 @@ fn path_matches(root: &Path, relative: &Path, expected: &FileState) -> Result<bo
 
 fn git_root(cwd: &Path) -> Result<PathBuf> {
     let output = Command::new("git")
+        .env_clear()
+        .envs(crate::command_sandbox::sanitized_environment())
         .arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--show-toplevel"])
@@ -251,6 +253,8 @@ fn git_root(cwd: &Path) -> Result<PathBuf> {
 
 fn git_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let output = Command::new("git")
+        .env_clear()
+        .envs(crate::command_sandbox::sanitized_environment())
         .arg("-C")
         .arg(root)
         .args([

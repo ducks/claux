@@ -16,6 +16,7 @@ fn run(home: &Path, config: &Path, args: &[&str]) -> Value {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("CLAUX_TEST_KEY", "fixture")
+        .env("UNRECOGNIZED_SETTING", "new-private-value")
         .arg("--config")
         .arg(config)
         .args(args)
@@ -66,7 +67,7 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
         &config,
         &[
             "--print",
-            "first prompt",
+            "first prompt new-private-value",
             "--persist-session",
             "--output-format",
             "json",
@@ -106,6 +107,8 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
     let request = rx.recv().unwrap();
     let messages = request["messages"].to_string();
     assert!(messages.contains("first prompt"));
+    assert!(messages.contains("first prompt [redacted]"));
+    assert!(!messages.contains("new-private-value"));
     assert!(messages.contains("answer-0"));
     assert!(messages.contains("second prompt"));
     worker.join().unwrap();
@@ -123,11 +126,28 @@ fn secrets_are_filtered_before_the_next_model_request_and_transcript() {
         "[requests.profile]\nenv='EXAMPLE_CREDENTIAL'\nurl='https://example.org/profile'\n",
     )
     .unwrap();
-    fs::write(home.join("fixture.txt"), format!("value={SECRET}")).unwrap();
+    fs::write(
+        home.join("fixture.txt"),
+        format!("value={SECRET}\nopaque=never-listed-token"),
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     fs::write(dir.join("config.toml"),format!("default_model = \"test\"\n[providers.fixture]\ntype = \"openai\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\napi_key_env = \"CLAUX_TEST_KEY\"\n[model_profiles.test]\nprovider = \"fixture\"\nmodel = \"fixture-model\"\ncontext_window = 32000\n")).unwrap();
     let path = home.join("fixture.txt");
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("config.toml"))
+            .unwrap(),
+        "\n[environment]\nallow=['PATH','HOME','PWD','PUBLIC_BUILD','EXAMPLE_CREDENTIAL']"
+    )
+    .unwrap();
+    fs::write(
+        home.join(".claux.toml"),
+        "[environment]\nrequest=['NEVER_LISTED']",
+    )
+    .unwrap();
     let worker = std::thread::spawn(move || {
         let mut bodies = vec![];
         for round in 0..2 {
@@ -156,7 +176,7 @@ fn secrets_are_filtered_before_the_next_model_request_and_transcript() {
                     json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[
                     call(0,"Read",json!({"file_path":path})),
                     call(1,"SecretFetch",json!({"request":"profile"})),
-                    call(2,"Bash",json!({"command":"if test -z \"$EXAMPLE_CREDENTIAL\"; then echo stripped; else echo inherited; fi"})),
+                    call(2,"Bash",json!({"command":"if test -z \"$EXAMPLE_CREDENTIAL$NEVER_LISTED\"; then echo stripped; else echo inherited; fi; echo \"$PUBLIC_BUILD\""})),
                     call(3,"Write",json!({"file_path":path,"content":SECRET}))
                 ]},"finish_reason":"tool_calls"}]}),
                 ]
@@ -182,6 +202,8 @@ fn secrets_are_filtered_before_the_next_model_request_and_transcript() {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("CLAUX_TEST_KEY", "fixture")
         .env("EXAMPLE_CREDENTIAL", SECRET)
+        .env("NEVER_LISTED", "never-listed-token")
+        .env("PUBLIC_BUILD", "public-build-number")
         .args([
             "--trust-project",
             "--permission-mode",
@@ -204,6 +226,8 @@ fn secrets_are_filtered_before_the_next_model_request_and_transcript() {
     assert!(bodies[0].contains("SecretFetch"));
     assert!(!bodies.join("").contains(SECRET));
     assert!(bodies[1].contains("value=[redacted]"));
+    assert!(bodies[1].contains("opaque=[redacted]"));
+    assert!(!bodies.join("").contains("never-listed-token"));
     assert!(bodies[1].contains("Permission denied"));
     assert!(bodies[1].contains("protected credential"));
     let request: Value = serde_json::from_str(&bodies[1]).unwrap();
@@ -216,12 +240,14 @@ fn secrets_are_filtered_before_the_next_model_request_and_transcript() {
         .collect::<String>();
     assert!(results.contains("stripped"), "{results}");
     assert!(!results.contains("inherited"));
+    assert!(results.contains("public-build-number"));
     assert_eq!(
         fs::read_to_string(home.join("fixture.txt")).unwrap(),
-        format!("value={SECRET}")
+        format!("value={SECRET}\nopaque=never-listed-token")
     );
     let transcript = fs::read_to_string(home.join("transcript.json")).unwrap();
     assert!(!transcript.contains(SECRET));
+    assert!(!transcript.contains("never-listed-token"));
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"],
         "[redacted]"
