@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap},
     Frame,
 };
 
@@ -36,6 +36,13 @@ fn count_line_rows(line: &Line<'static>, width: u16) -> usize {
     Paragraph::new(vec![line.clone()])
         .wrap(Wrap { trim: false })
         .line_count(width)
+}
+
+/// Keep a one-cell inset for the editor cursor and text wrapping.
+pub(super) fn panel() -> Block<'static> {
+    Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .padding(Padding::horizontal(1))
 }
 
 /// Draw the chat screen.
@@ -182,11 +189,7 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
     app.total_lines = total_rows;
 
     let messages_widget = Paragraph::new(render_lines)
-        .block(
-            Block::default()
-                .borders(Borders::LEFT | Borders::RIGHT)
-                .border_style(Style::default().fg(app.theme.dim)),
-        )
+        .block(Block::default().padding(Padding::horizontal(1)))
         .wrap(Wrap { trim: false })
         .scroll((local_offset, 0));
     f.render_widget(messages_widget, msg_area);
@@ -577,8 +580,7 @@ fn draw_input_and_status(
         ]));
 
         let perm_widget = Paragraph::new(perm_lines).block(
-            Block::default()
-                .borders(Borders::ALL)
+            panel()
                 .border_style(Style::default().fg(app.theme.warning))
                 .title(" Permission Required "),
         );
@@ -607,8 +609,7 @@ fn draw_input_and_status(
         let input_widget = Paragraph::new(input_lines)
             .style(Style::default().fg(app.theme.fg))
             .block(
-                Block::default()
-                    .borders(Borders::ALL)
+                panel()
                     .border_style(Style::default().fg(if app.mode == Mode::Input {
                         app.theme.user
                     } else if let Some(activity) = &app.activity {
