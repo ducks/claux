@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 use std::collections::HashMap;
@@ -495,11 +495,8 @@ impl HomeScreen {
                 Style::default().fg(self.theme.warning),
             ));
         }
-        let header = Paragraph::new(header_lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(self.theme.border)),
-        );
+        let header = Paragraph::new(header_lines)
+            .block(super::ui::panel().border_style(Style::default().fg(self.theme.border)));
         f.render_widget(header, chunks[0]);
 
         // Tree view, or the provider/model picker while creating a chat.
@@ -510,8 +507,7 @@ impl HomeScreen {
         };
 
         let tree_widget = Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
+            super::ui::panel()
                 .border_style(Style::default().fg(self.theme.border))
                 .title(panel_title),
         );
@@ -528,8 +524,7 @@ impl HomeScreen {
                 let input_widget = Paragraph::new(prompt)
                     .style(Style::default().fg(self.theme.fg))
                     .block(
-                        Block::default()
-                            .borders(Borders::ALL)
+                        super::ui::panel()
                             .border_style(Style::default().fg(self.theme.info))
                             .title(" Provider / Model "),
                     );
@@ -549,8 +544,7 @@ impl HomeScreen {
                 let input_widget = Paragraph::new(prompt)
                     .style(Style::default().fg(self.theme.fg))
                     .block(
-                        Block::default()
-                            .borders(Borders::ALL)
+                        super::ui::panel()
                             .border_style(Style::default().fg(self.theme.info))
                             .title(" New Session "),
                     );
@@ -563,8 +557,7 @@ impl HomeScreen {
                 let input_widget = Paragraph::new(prompt)
                     .style(Style::default().fg(self.theme.fg))
                     .block(
-                        Block::default()
-                            .borders(Borders::ALL)
+                        super::ui::panel()
                             .border_style(Style::default().fg(self.theme.info))
                             .title(" New Project "),
                     );
@@ -583,8 +576,7 @@ impl HomeScreen {
                     Span::styled("(y)es / (n)o", Style::default().fg(self.theme.dim)),
                 ]))
                 .block(
-                    Block::default()
-                        .borders(Borders::ALL)
+                    super::ui::panel()
                         .border_style(Style::default().fg(self.theme.error))
                         .title(" Confirm Delete "),
                 );
@@ -603,11 +595,7 @@ impl HomeScreen {
                     Span::styled("q", Style::default().fg(self.theme.info)),
                     Span::styled(":quit", Style::default().fg(self.theme.dim)),
                 ]))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(self.theme.border)),
-                );
+                .block(super::ui::panel().border_style(Style::default().fg(self.theme.border)));
                 f.render_widget(help, chunks[2]);
             }
         }
