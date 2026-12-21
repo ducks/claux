@@ -787,6 +787,8 @@ async fn read_openai_sse_body(
                         // here: a gateway may emit the finish chunk before
                         // trailing argument deltas, and parsing the buffer
                         // early would report those calls as malformed.
+                        // The shared turn controller checks text-only
+                        // completions after this stream has drained.
                         "tool_calls" | "stop" => {}
                         "length" => {
                             let _ = tx
