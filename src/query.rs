@@ -1,4 +1,5 @@
 pub(crate) mod goal;
+mod tool_markup;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -26,6 +27,25 @@ use crate::tools::ToolRegistry;
 pub type SteeringQueue = Arc<Mutex<VecDeque<String>>>;
 
 const MAX_PARALLEL_TOOLS: usize = 8;
+
+/// A retry invalidates only the current provider attempt. Text before a
+/// previous successful tool batch has already entered conversation history.
+#[derive(Default)]
+struct TurnText {
+    value: String,
+    attempt_start: usize,
+}
+
+impl TurnText {
+    fn observe(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::ModelRequest => self.attempt_start = self.value.len(),
+            StreamEvent::Text(t) => self.value.push_str(&t),
+            StreamEvent::Retry(_) => self.value.truncate(self.attempt_start),
+            _ => {}
+        }
+    }
+}
 
 struct TokenEstimates {
     start: usize,
@@ -1435,15 +1455,11 @@ impl Engine {
         self.begin_checkpoint();
 
         let collector = tokio::spawn(async move {
-            let mut text = String::new();
+            let mut text = TurnText::default();
             while let Some(event) = rx.recv().await {
-                match event {
-                    StreamEvent::Text(t) => text.push_str(&t),
-                    StreamEvent::Retry(_) => text.clear(),
-                    _ => {}
-                }
+                text.observe(event);
             }
-            text
+            text.value
         });
 
         let message = self.take_user_message(user_input);
@@ -1466,15 +1482,11 @@ impl Engine {
         self.start_recording();
         self.begin_checkpoint();
         let collector = tokio::spawn(async move {
-            let mut text = String::new();
+            let mut text = TurnText::default();
             while let Some(event) = rx.recv().await {
-                match event {
-                    StreamEvent::Text(t) => text.push_str(&t),
-                    StreamEvent::Retry(_) => text.clear(),
-                    _ => {}
-                }
+                text.observe(event);
             }
-            text
+            text.value
         });
         let result = self.run_turn(message, tx, false, cancel).await;
         self.finish_recording();
@@ -1497,7 +1509,7 @@ impl Engine {
         self.begin_checkpoint();
         let collector_cancel = cancel.clone();
         let collector = tokio::spawn(async move {
-            let mut text = String::new();
+            let mut text = TurnText::default();
             let mut failure = None;
             while let Some(event) = rx.recv().await {
                 if failure.is_none() {
@@ -1506,13 +1518,9 @@ impl Engine {
                         collector_cancel.cancel();
                     }
                 }
-                match event {
-                    StreamEvent::Text(t) => text.push_str(&t),
-                    StreamEvent::Retry(_) => text.clear(),
-                    _ => {}
-                }
+                text.observe(event);
             }
-            (text, failure)
+            (text.value, failure)
         });
         let result = self.run_turn(message, tx, false, cancel).await;
         self.finish_recording();
@@ -1866,7 +1874,10 @@ impl Engine {
                         _ => {}
                     }
                     if let Some(failure) = &failure {
-                        self.record_failure(failure, transient_attempts + 1);
+                        self.record_failure(
+                            failure,
+                            transient_attempts + malformed_tool_retries + 1,
+                        );
                     }
                     let _ = tx.send(StreamEvent::Error(err_str.clone())).await;
                     return Err(e);
@@ -1874,18 +1885,15 @@ impl Engine {
             };
 
             let mut text_buf = String::new();
+            let mut visible = tool_markup::TextStream::default();
             let mut pending_text = String::new();
             let mut reasoning_text = String::new();
             let mut reasoning_details = Vec::new();
             let mut tool_uses: Vec<(String, String, serde_json::Value)> = Vec::new();
             let mut had_error = false;
             let mut stream_interrupted = false;
-            // Whether this attempt has produced anything the caller can already
-            // see or act on. Once it has, the attempt cannot be retried: the
-            // UI has rendered text it would have to un-render, or a tool has
-            // been announced and reissuing the batch would run it twice.
-            //
-            // Retry recovery is only safe before this flips.
+            // Text is provisional until a tool is announced. Never retry
+            // an announced batch, even if a later call is malformed.
             let mut committed = false;
             let mut model_status = "completed";
             let mut model_failure: Option<ApiFailureKind> = None;
@@ -1910,7 +1918,7 @@ impl Engine {
                                 usage: model_usage,
                             });
                             self.checkpoint_transcript();
-                            self.record_failure(&failure, transient_attempts + 1);
+                            self.record_failure(&failure, transient_attempts + malformed_tool_retries + 1);
                             return Err(anyhow::Error::new(failure));
                         }
                     },
@@ -1918,6 +1926,29 @@ impl Engine {
                         stream_interrupted = true;
                         break;
                     }
+                };
+                // Wait for the entire stream, including trailing tool deltas
+                // and usage. A finish reason alone isn't a turn boundary.
+                let event = if matches!(event, ApiEvent::Done) {
+                    if cancel.is_cancelled() {
+                        stream_interrupted = true;
+                        break;
+                    }
+                    text_buf.push_str(&pending_text);
+                    if !committed && tool_markup::malformed(&text_buf, &tool_defs) {
+                        // A stateful transport may already have advanced its
+                        // cursor. Rebuild from accepted history on retry.
+                        self.provider.reset_session();
+                        ApiEvent::Error(ApiFailure::new(
+                            ApiFailureKind::MalformedToolMarkup,
+                            "Incomplete tool markup in assistant text without a structured call. \
+                             No tool from this response ran. Correction budget exhausted.",
+                        ))
+                    } else {
+                        ApiEvent::Done
+                    }
+                } else {
+                    event
                 };
                 match event {
                     ApiEvent::Text(t) => {
@@ -1929,8 +1960,11 @@ impl Engine {
                         if t.is_empty() {
                             continue;
                         }
-                        let _ = tx.send(StreamEvent::Text(t.clone())).await;
                         text_buf.push_str(&t);
+                        let chunk = visible.next(&text_buf, committed);
+                        if !chunk.is_empty() {
+                            let _ = tx.send(StreamEvent::Text(chunk.into())).await;
+                        }
                     }
                     ApiEvent::Reasoning { text, details } => {
                         let _ = tx.send(StreamEvent::Reasoning).await;
@@ -1944,6 +1978,10 @@ impl Engine {
                         mut name,
                         mut input,
                     } => {
+                        let chunk = visible.flush(&text_buf);
+                        if !chunk.is_empty() {
+                            let _ = tx.send(StreamEvent::Text(chunk.into())).await;
+                        }
                         if secrets.enabled() {
                             secrets.scrub(&mut id);
                             secrets.scrub(&mut name);
@@ -1989,9 +2027,9 @@ impl Engine {
                             .await;
                     }
                     ApiEvent::Done => {
-                        if !pending_text.is_empty() {
-                            text_buf.push_str(&pending_text);
-                            let _ = tx.send(StreamEvent::Text(pending_text)).await;
+                        let chunk = visible.flush(&text_buf);
+                        if !chunk.is_empty() {
+                            let _ = tx.send(StreamEvent::Text(chunk.into())).await;
                         }
                         break;
                     }
@@ -2024,18 +2062,27 @@ impl Engine {
                                     break;
                                 }
                                 ApiFailureKind::MalformedToolArguments
-                                    if malformed_tool_retries < MAX_MALFORMED_TOOL_RETRIES =>
+                                | ApiFailureKind::MalformedToolMarkup
+                                    if malformed_tool_retries < MAX_MALFORMED_TOOL_RETRIES
+                                        && rounds < self.max_rounds =>
                                 {
                                     malformed_tool_retries += 1;
-                                    model_failure = Some(ApiFailureKind::MalformedToolArguments);
-                                    retry_prompt =
-                                        Some(Self::malformed_tool_retry_prompt(&failure.message));
-                                    let _ = tx
-                                        .send(StreamEvent::Retry(
-                                            "model returned malformed tool arguments; retrying once"
-                                                .to_string(),
-                                        ))
-                                        .await;
+                                    model_failure = Some(failure.kind);
+                                    let (prompt, notice) = if failure.kind
+                                        == ApiFailureKind::MalformedToolMarkup
+                                    {
+                                        (
+                                            tool_markup::CORRECTION.into(),
+                                            "incomplete tool markup in assistant text, requesting a structured call once",
+                                        )
+                                    } else {
+                                        (
+                                            Self::malformed_tool_retry_prompt(&failure.message),
+                                            "model returned malformed tool arguments; retrying once",
+                                        )
+                                    };
+                                    retry_prompt = Some(prompt);
+                                    let _ = tx.send(StreamEvent::Retry(notice.into())).await;
                                     had_error = true;
                                     model_status = "retry";
                                     break;
@@ -2103,7 +2150,10 @@ impl Engine {
                             usage: model_usage,
                         });
                         self.checkpoint_transcript();
-                        self.record_failure(&failure, transient_attempts + 1);
+                        self.record_failure(
+                            &failure,
+                            transient_attempts + malformed_tool_retries + 1,
+                        );
                         // Keep the detail in the rendered message: `context`
                         // alone would leave `to_string()` as just "API error"
                         // and push the cause into the error source, which
@@ -2117,16 +2167,20 @@ impl Engine {
                 }
             }
 
+            if stream_interrupted {
+                visible.discard_pending(&mut text_buf);
+            }
             // A terminal marker alone is not a usable turn. Some compatible
             // providers occasionally return a nominally completed first
             // response with zero usage and no content (or reasoning without a
             // final answer). Treat that as a protocol failure instead of
             // reporting a successful, empty one-shot result to callers. An
             // empty follow-up after a meaningful tool round remains a valid
-            // way to end an otherwise productive turn.
+            // way to end an otherwise productive turn unless a correction
+            // is still outstanding.
             let empty_completion = !stream_interrupted
                 && !had_error
-                && !turn_had_meaningful_response
+                && (!turn_had_meaningful_response || malformed_tool_retries > 0)
                 && text_buf.trim().is_empty()
                 && tool_uses.is_empty();
 
@@ -2166,7 +2220,7 @@ impl Engine {
                 );
                 let _ = tx.send(StreamEvent::Error(failure.message.clone())).await;
                 self.checkpoint_transcript();
-                self.record_failure(&failure, transient_attempts + 1);
+                self.record_failure(&failure, transient_attempts + malformed_tool_retries + 1);
                 return Err(anyhow::Error::new(failure));
             }
 

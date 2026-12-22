@@ -19,6 +19,8 @@ pub enum ApiFailureKind {
     OutputLimitExceeded,
     /// The model emitted tool-call arguments that are not valid JSON.
     MalformedToolArguments,
+    /// A text-only completion ended inside a literal tool-call envelope.
+    MalformedToolMarkup,
     /// The provider throttled the request (HTTP 429). Retryable.
     RateLimited,
     /// The provider or its upstream is temporarily unable to serve the
@@ -54,6 +56,7 @@ impl ApiFailureKind {
             Self::ContextExceeded => "context_exceeded",
             Self::OutputLimitExceeded => "output_limit_exceeded",
             Self::MalformedToolArguments => "malformed_tool_arguments",
+            Self::MalformedToolMarkup => "malformed_tool_markup",
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::Authentication => "authentication",
@@ -75,7 +78,7 @@ impl ApiFailureKind {
             Self::Authentication => 12,
             Self::ContextExceeded => 13,
             Self::PolicyRejection => 14,
-            Self::ProtocolError | Self::MalformedToolArguments => 15,
+            Self::ProtocolError | Self::MalformedToolArguments | Self::MalformedToolMarkup => 15,
             Self::ModelNotFound => 16,
             Self::Network => 17,
             Self::OutputLimitExceeded => 18,
@@ -548,6 +551,7 @@ mod tests {
             K::ContextExceeded,
             K::OutputLimitExceeded,
             K::MalformedToolArguments,
+            K::MalformedToolMarkup,
             K::Authentication,
             K::ModelNotFound,
             K::PolicyRejection,

@@ -1129,10 +1129,16 @@ async fn collect_events(
 
 fn final_text(dir: &Path) -> Result<String> {
     let mut text = String::new();
+    let mut attempt_start = 0;
     for line in BufReader::new(File::open(dir.join("events.jsonl"))?).lines() {
         let event: Value = serde_json::from_str(&line?)?;
         match event["type"].as_str() {
-            Some("turn_started" | "retry" | "repair_started") => text.clear(),
+            Some("turn_started" | "repair_started") => {
+                text.clear();
+                attempt_start = 0;
+            }
+            Some("model_request") => attempt_start = text.len(),
+            Some("retry") => text.truncate(attempt_start),
             Some("text") => text.push_str(event["data"]["text"].as_str().unwrap_or_default()),
             _ => {}
         }
@@ -1285,10 +1291,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         event(dir.path(), "text", json!({"text":"old turn"}))?;
         event(dir.path(), "turn_started", json!({}))?;
+        event(dir.path(), "text", json!({"text":"prior round "}))?;
+        event(dir.path(), "model_request", json!({}))?;
         event(dir.path(), "text", json!({"text":"rejected"}))?;
         event(dir.path(), "retry", json!({}))?;
         event(dir.path(), "text", json!({"text":"accepted"}))?;
-        assert_eq!(final_text(dir.path())?, "accepted");
+        assert_eq!(final_text(dir.path())?, "prior round accepted");
         Ok(())
     }
 

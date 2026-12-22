@@ -608,7 +608,8 @@ parse stderr. `result` is then `null` and `outcome` classifies what happened:
 ```
 
 `failure.kind` is one of `context_exceeded`, `output_limit_exceeded`,
-`malformed_tool_arguments`, `rate_limited`, `unavailable`, `authentication`,
+`malformed_tool_arguments`, `malformed_tool_markup`, `rate_limited`,
+`unavailable`, `authentication`,
 `model_not_found`, `policy_rejection`, `protocol_error`, `network`,
 `cancelled`, or `other`. The same object appears under `outcome.failure` in
 the transcript. Both additions are backwards compatible with the existing
@@ -620,6 +621,12 @@ three times with exponential backoff before the turn fails, honoring a capped
 after a tool call has been surfaced, and waiting stops immediately on `SIGINT`
 or `SIGTERM`. Each retry is recorded as a model round with `status: "retry"`
 and its failure kind in the transcript.
+
+If assistant text ends inside an unquoted tool invocation for an advertised
+tool and no structured call arrived, Claux requests a structured correction
+once within the round limit. This shares the retry budget for malformed
+arguments. Claux never runs commands parsed from assistant text. Repeated
+incomplete markup fails with `malformed_tool_markup`.
 
 The one-shot exit status encodes the failure kind so a caller that does not
 read JSON can still tell a rate limit from a bad credential:
@@ -634,7 +641,7 @@ read JSON can still tell a rate limit from a bad credential:
 | `12` | authentication or billing rejected |
 | `13` | context window exceeded after compaction attempts |
 | `14` | provider policy rejection |
-| `15` | protocol error, including malformed tool arguments and empty completions |
+| `15` | protocol error, including malformed tool arguments, incomplete tool markup and empty completions |
 | `16` | model or endpoint not found |
 | `17` | network failure after retries |
 | `18` | output token limit reached at the maximum budget |
