@@ -418,12 +418,13 @@ mod tests {
         let new = dir.path().join("new.txt");
         fs::write(&old, "").unwrap();
         fs::write(&new, "").unwrap();
-        fs::File::open(&old)
-            .unwrap()
+        // Windows refuses set_modified on a read-only handle.
+        let writable =
+            |path: &std::path::Path| fs::OpenOptions::new().write(true).open(path).unwrap();
+        writable(&old)
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10))
             .unwrap();
-        fs::File::open(&new)
-            .unwrap()
+        writable(&new)
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20))
             .unwrap();
         let result = bounded(
