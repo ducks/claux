@@ -432,9 +432,11 @@ mod tests {
             Default::default(),
             CancellationToken::new(),
         );
+        // Glob reports canonical paths: \\?\ and long names on Windows,
+        // /private/var on macOS.
         assert_eq!(
             result.content.lines().next().unwrap(),
-            new.to_string_lossy()
+            new.canonicalize().unwrap().to_string_lossy()
         );
         let denied = search(
             serde_json::from_value(json!({"pattern":"../**/*", "path":dir.path()})).unwrap(),
