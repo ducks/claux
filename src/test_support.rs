@@ -114,10 +114,7 @@ impl RecordingSseServer {
                 // exactly content-length bytes.
                 let mut raw = Vec::new();
                 let mut buffer = [0_u8; 4096];
-                loop {
-                    let Ok(read) = socket.read(&mut buffer).await else {
-                        break;
-                    };
+                while let Ok(read) = socket.read(&mut buffer).await {
                     if read == 0 {
                         break;
                     }

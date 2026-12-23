@@ -237,14 +237,11 @@ context_window = 32000
     assert!(names.contains(&"Read"));
     assert!(names.contains(&"TaskReport"));
     assert_eq!(requests.iter().filter(|(worker, _)| *worker).count(), 2);
-    assert!(requests
-        .iter()
-        .filter(|(worker, _)| *worker)
-        .last()
-        .unwrap()
-        .1["messages"]
-        .to_string()
-        .contains("acceptance_checks_passed"));
+    assert!(
+        requests.iter().rfind(|(worker, _)| *worker).unwrap().1["messages"]
+            .to_string()
+            .contains("acceptance_checks_passed")
+    );
     let parent = &requests.iter().find(|(worker, _)| !*worker).unwrap().1;
     assert!(!parent["tools"]
         .as_array()
@@ -539,7 +536,7 @@ context_window = 32000
     };
     let started = json_output(cli(
         home.path(),
-        &[
+        [
             "--config",
             config.to_str().unwrap(),
             "task",
