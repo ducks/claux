@@ -218,12 +218,16 @@ impl TuiProcess {
             })
     }
 
-    fn diagnostics_dir(&self) -> std::path::PathBuf {
+    fn data_dir(&self) -> std::path::PathBuf {
         #[cfg(target_os = "macos")]
         let base = self._storage.path().join("Library/Application Support");
         #[cfg(not(target_os = "macos"))]
         let base = self._storage.path().join("data");
-        base.join("claux/diagnostics")
+        base.join("claux")
+    }
+
+    fn diagnostics_dir(&self) -> std::path::PathBuf {
+        self.data_dir().join("diagnostics")
     }
 }
 
@@ -276,7 +280,7 @@ context_window = 32000
         .write_all(b"/task start inspect this project\r")
         .unwrap();
     process.wait_for_output(b"Started and selected task");
-    let task_root = process._storage.path().join("data/claux/tasks");
+    let task_root = process.data_dir().join("tasks");
     assert!(std::fs::read_dir(task_root).unwrap().any(|entry| entry
         .unwrap()
         .path()
