@@ -8,7 +8,9 @@ use tokio_util::sync::CancellationToken;
 use super::error::ApiFailure;
 use super::provider::{Provider, ProviderStream};
 use super::stream::{ApiEvent, Utf8LineDecoder};
-use super::types::{ContentBlock, Message, MessageContent, ToolDefinition, Usage};
+use super::types::{
+    ContentBlock, Message, MessageContent, ToolDefinition, Usage, IMAGES_FROM_TOOLS_NOTE,
+};
 
 /// OpenAI-compatible API provider.
 /// Works with Ollama, vLLM, LMStudio, OpenAI, and anything that speaks
@@ -105,6 +107,7 @@ impl OpenAICompatProvider {
                     let mut image_parts = Vec::new();
                     let mut tool_calls = Vec::new();
                     let mut tool_results = Vec::new();
+                    let mut tool_result_images = Vec::new();
                     let mut reasoning_text = String::new();
                     let mut reasoning_details = Vec::new();
 
@@ -143,12 +146,27 @@ impl OpenAICompatProvider {
                             ContentBlock::ToolResult {
                                 tool_use_id,
                                 content,
+                                images,
                                 ..
                             } => {
                                 tool_results.push(json!({
                                     "role": "tool",
                                     "tool_call_id": tool_use_id,
                                     "content": content,
+                                }));
+                                // Tool messages are text-only in this API
+                                // family; images ride in a follow-up user
+                                // message so vision models still see them.
+                                tool_result_images.extend(images.iter().map(|source| {
+                                    json!({
+                                        "type": "image_url",
+                                        "image_url": {
+                                            "url": format!(
+                                                "data:{};base64,{}",
+                                                source.media_type, source.data
+                                            )
+                                        }
+                                    })
                                 }));
                             }
                         }
@@ -166,6 +184,12 @@ impl OpenAICompatProvider {
                     } else if !tool_results.is_empty() {
                         for result in tool_results {
                             out.push(result);
+                        }
+                        if !tool_result_images.is_empty() {
+                            let mut content =
+                                vec![json!({"type": "text", "text": IMAGES_FROM_TOOLS_NOTE})];
+                            content.extend(tool_result_images);
+                            out.push(json!({"role": "user", "content": content}));
                         }
                     } else if !text_parts.is_empty()
                         || !image_parts.is_empty()
@@ -895,6 +919,31 @@ mod tests {
     }
 
     #[test]
+    fn attaches_tool_result_images_as_followup_user_message() {
+        let messages = vec![Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_use_id: "call-1".into(),
+            content: "Read image".into(),
+            images: vec![ImageSource {
+                source_type: "base64".into(),
+                media_type: "image/png".into(),
+                data: "aGVsbG8=".into(),
+            }],
+            is_error: None,
+        }])];
+        let converted = OpenAICompatProvider::convert_messages(&messages, "system", false);
+        assert_eq!(converted[1]["role"], "tool");
+        assert_eq!(converted[1]["content"], "Read image");
+        assert_eq!(converted[2]["role"], "user");
+        let content = converted[2]["content"].as_array().unwrap();
+        assert_eq!(content[0]["text"], IMAGES_FROM_TOOLS_NOTE);
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+    }
+
+    #[test]
     fn enables_provider_prompt_caching_when_configured() {
         let provider = OpenAICompatProvider::new(
             "https://openrouter.ai/api/v1",
@@ -1036,6 +1085,7 @@ mod tests {
             history.push(Message::tool_results(vec![ContentBlock::ToolResult {
                 tool_use_id: "call-1".into(),
                 content: "example contents".into(),
+                images: Vec::new(),
                 is_error: None,
             }]));
             let restored: Vec<Message> =

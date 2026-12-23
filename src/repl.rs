@@ -714,6 +714,7 @@ mod tests {
             Message::tool_results(vec![ContentBlock::ToolResult {
                 tool_use_id: "tu_1".to_string(),
                 content: "huge noisy output".to_string(),
+                images: Vec::new(),
                 is_error: None,
             }]),
             Message::assistant_text("All green."),

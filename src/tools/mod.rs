@@ -28,15 +28,18 @@ use crate::command_sandbox::CommandSandbox;
 use crate::sandbox::SandboxPolicy;
 
 /// Output from a tool execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
     pub sub_agent: Option<Box<agent::SubAgentReport>>,
+    /// Images produced by the tool (e.g. Read on a PNG/JPEG/GIF/WebP file).
+    pub images: Vec<crate::api::ImageSource>,
 }
 
 fn interrupted_output() -> ToolOutput {
     ToolOutput {
+        images: Vec::new(),
         sub_agent: None,
         content: "Interrupted by user.".to_string(),
         is_error: true,
@@ -45,6 +48,7 @@ fn interrupted_output() -> ToolOutput {
 
 fn sandbox_denied_output(error: anyhow::Error) -> ToolOutput {
     ToolOutput {
+        images: Vec::new(),
         sub_agent: None,
         content: error.to_string(),
         is_error: true,
@@ -435,6 +439,7 @@ impl ToolRegistry {
         let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
             let available: Vec<&str> = self.tools.iter().map(|t| t.name()).collect();
             return ToolOutput {
+                images: Vec::new(),
                 sub_agent: None,
                 content: format!(
                     "Unknown tool: {name}. Available tools: {}",
@@ -447,6 +452,7 @@ impl ToolRegistry {
         match tool.execute_with_progress(input, cancel, progress).await {
             Ok(output) => output,
             Err(e) => ToolOutput {
+                images: Vec::new(),
                 sub_agent: None,
                 content: format!("Tool {name} failed: {e}"),
                 is_error: true,
@@ -517,6 +523,7 @@ mod tests {
         }
         async fn execute(&self, _: Value, _: CancellationToken) -> Result<ToolOutput> {
             Ok(ToolOutput {
+                images: Vec::new(),
                 content: "ok".into(),
                 is_error: false,
                 sub_agent: None,

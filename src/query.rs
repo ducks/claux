@@ -2231,6 +2231,7 @@ impl Engine {
                         result_blocks.push(ContentBlock::ToolResult {
                             tool_use_id: id.clone(),
                             content: Self::INTERRUPTED_BY_USER.to_string(),
+                            images: Vec::new(),
                             is_error: Some(true),
                         });
                     }
@@ -2384,6 +2385,7 @@ impl Engine {
             results.push(ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
                 content: content.into(),
+                images: Vec::new(),
                 is_error: Some(true),
             });
         }
@@ -2415,6 +2417,7 @@ impl Engine {
                 interrupted = true;
                 outputs[idx] = Some(TimedToolOutput {
                     output: crate::tools::ToolOutput {
+                        images: Vec::new(),
                         sub_agent: None,
                         content: Self::INTERRUPTED_BY_USER.to_string(),
                         is_error: true,
@@ -2431,6 +2434,7 @@ impl Engine {
             if self.steering_pending() {
                 outputs[idx] = Some(TimedToolOutput {
                     output: crate::tools::ToolOutput {
+                        images: Vec::new(),
                         sub_agent: None,
                         content: Self::SKIPPED_FOR_STEERING.to_string(),
                         is_error: true,
@@ -2472,6 +2476,7 @@ impl Engine {
                         let started = Instant::now();
                         let output = if cancel.is_cancelled() || this.steering_pending() {
                             crate::tools::ToolOutput {
+                                images: Vec::new(),
                                 sub_agent: None,
                                 content: if cancel.is_cancelled() {
                                     Self::INTERRUPTED_BY_USER
@@ -2509,6 +2514,7 @@ impl Engine {
                         .await
                 }
                 PermissionResult::Deny(reason) => crate::tools::ToolOutput {
+                    images: Vec::new(),
                     sub_agent: None,
                     content: format!("Permission denied: {reason}"),
                     is_error: true,
@@ -2516,6 +2522,7 @@ impl Engine {
                 PermissionResult::Ask { message, diff } => {
                     if !interactive && name == "SecretFetch" {
                         crate::tools::ToolOutput {
+                            images: Vec::new(),
                             sub_agent: None,
                             content:"Permission denied: SecretFetch needs interactive approval for each request.".into(),
                             is_error:true,
@@ -2524,7 +2531,7 @@ impl Engine {
                         // One-shot mode has no prompt to ask the user, so a
                         // tool requiring confirmation must be denied rather
                         // than silently auto-allowed.
-                        crate::tools::ToolOutput {
+                        crate::tools::ToolOutput { images: Vec::new(),
                             sub_agent: None,
                             content: format!(
                                 "Permission denied: {message} (one-shot mode has no prompt; set permission_mode in config.toml to allow)"
@@ -2562,6 +2569,11 @@ impl Engine {
             if was_truncated {
                 tracing::debug!("Truncated tool output for {}", name);
             }
+            let images = if output.is_error {
+                Vec::new()
+            } else {
+                std::mem::take(&mut output.images)
+            };
 
             self.fire_hook(&HookTrigger::OnToolComplete).await;
             let _ = tx
@@ -2587,6 +2599,7 @@ impl Engine {
             result_blocks.push(ContentBlock::ToolResult {
                 tool_use_id: id.clone(),
                 content,
+                images,
                 is_error: if output.is_error { Some(true) } else { None },
             });
         }
@@ -2769,12 +2782,14 @@ impl Engine {
             Ok((content, changed)) => {
                 self.refresh_mcp_context(changed);
                 crate::tools::ToolOutput {
+                    images: Vec::new(),
                     content,
                     is_error: false,
                     sub_agent: None,
                 }
             }
             Err(error) => crate::tools::ToolOutput {
+                images: Vec::new(),
                 content: format!("McpManage failed: {error}"),
                 is_error: true,
                 sub_agent: None,
@@ -2863,7 +2878,7 @@ impl Engine {
             biased;
             response = resp_rx => response,
             _ = cancel.cancelled() => {
-                return crate::tools::ToolOutput {
+                return crate::tools::ToolOutput { images: Vec::new(),
                     sub_agent: None,
                     content: "Permission request cancelled by user.".to_string(),
                     is_error: true,
@@ -2908,6 +2923,7 @@ impl Engine {
             // steering_pending check skips the rest of the batch.
             Ok(PermissionResponse::Deny) | Ok(PermissionResponse::DenyAndCancel) | Err(_) => {
                 crate::tools::ToolOutput {
+                    images: Vec::new(),
                     sub_agent: None,
                     content: "Permission denied by user.".to_string(),
                     is_error: true,
@@ -4626,6 +4642,7 @@ mod tests {
             let ContentBlock::ToolResult {
                 tool_use_id,
                 content,
+                images: _,
                 is_error,
             } = &results[index]
             else {
@@ -4670,6 +4687,7 @@ mod tests {
             tokio::task::yield_now().await;
             self.active.fetch_sub(1, Ordering::SeqCst);
             Ok(crate::tools::ToolOutput {
+                images: Vec::new(),
                 sub_agent: None,
                 content: input.to_string(),
                 is_error: false,
@@ -4719,6 +4737,7 @@ mod tests {
             let ContentBlock::ToolResult {
                 tool_use_id,
                 content,
+                images: _,
                 is_error,
             } = result
             else {
@@ -5811,6 +5830,7 @@ mod tests {
             Message::tool_results(vec![ContentBlock::ToolResult {
                 tool_use_id: "call_1".to_string(),
                 content: "contents".to_string(),
+                images: Vec::new(),
                 is_error: None,
             }]),
         ]);
@@ -6185,6 +6205,7 @@ mod tests {
                 tool_use_id,
                 is_error,
                 content,
+                images: _,
             } => {
                 assert_eq!(tool_use_id, "test1");
                 assert_eq!(*is_error, Some(true));

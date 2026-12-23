@@ -933,6 +933,7 @@ mod tests {
                 content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
                     tool_use_id: "tu_1".to_string(),
                     content: "ok".to_string(),
+                    images: Vec::new(),
                     is_error: None,
                 }]),
             },

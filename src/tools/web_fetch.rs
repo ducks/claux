@@ -133,6 +133,7 @@ impl Tool for WebFetchTool {
             Ok(url) => url,
             Err(e) => {
                 return Ok(ToolOutput {
+                    images: Vec::new(),
                     sub_agent: None,
                     content: format!("Invalid URL: {e}"),
                     is_error: true,
@@ -143,6 +144,7 @@ impl Tool for WebFetchTool {
             Ok(response) => response,
             Err(error) => {
                 return Ok(ToolOutput {
+                    images: Vec::new(),
                     sub_agent: None,
                     content: error,
                     is_error: true,
@@ -153,6 +155,7 @@ impl Tool for WebFetchTool {
         let status = response.status();
         if !status.is_success() {
             return Ok(ToolOutput {
+                images: Vec::new(),
                 sub_agent: None,
                 content: format!(
                     "HTTP {}: {}",
@@ -175,6 +178,7 @@ impl Tool for WebFetchTool {
             Ok(body) => body,
             Err(error) => {
                 return Ok(ToolOutput {
+                    images: Vec::new(),
                     sub_agent: None,
                     content: error,
                     is_error: true,
@@ -194,6 +198,7 @@ impl Tool for WebFetchTool {
         }
 
         Ok(ToolOutput {
+            images: Vec::new(),
             sub_agent: None,
             content: text,
             is_error: false,

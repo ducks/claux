@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// Lead text for the synthetic user message that carries images returned by
+/// tools, since tool messages are text-only in the OpenAI API families.
+pub const IMAGES_FROM_TOOLS_NOTE: &str = "Image content attached from tool results above.";
+
 /// A message in the conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -48,6 +52,11 @@ pub enum ContentBlock {
     ToolResult {
         tool_use_id: String,
         content: String,
+        /// Images returned by the tool. Anthropic nests these inside the
+        /// tool_result block (rewritten at request build time); OpenAI-family
+        /// adapters emit them as a follow-up user message.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageSource>,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
     },
@@ -195,6 +204,7 @@ mod tests {
         let msg = Message::tool_results(vec![ContentBlock::ToolResult {
             tool_use_id: "tu_123".to_string(),
             content: "file contents here".to_string(),
+            images: Vec::new(),
             is_error: None,
         }]);
         let json = serde_json::to_value(&msg).unwrap();
@@ -202,8 +212,33 @@ mod tests {
         let blocks = json["content"].as_array().unwrap();
         assert_eq!(blocks[0]["type"], "tool_result");
         assert_eq!(blocks[0]["tool_use_id"], "tu_123");
+        // images is skipped when empty
+        assert!(blocks[0].get("images").is_none());
         // is_error should be absent when None
         assert!(blocks[0].get("is_error").is_none());
+    }
+
+    #[test]
+    fn tool_result_with_images_serializes_images() {
+        let block = ContentBlock::ToolResult {
+            tool_use_id: "tu_789".to_string(),
+            content: "Read image".to_string(),
+            images: vec![ImageSource {
+                source_type: "base64".to_string(),
+                media_type: "image/png".to_string(),
+                data: "aGVsbG8=".to_string(),
+            }],
+            is_error: None,
+        };
+        let json = serde_json::to_value(&block).unwrap();
+        assert_eq!(json["type"], "tool_result");
+        assert_eq!(json["content"], "Read image");
+        assert_eq!(json["images"][0]["media_type"], "image/png");
+        let restored: ContentBlock = serde_json::from_value(json).unwrap();
+        match restored {
+            ContentBlock::ToolResult { images, .. } => assert_eq!(images.len(), 1),
+            other => panic!("expected tool result, got {other:?}"),
+        }
     }
 
     #[test]
@@ -227,6 +262,7 @@ mod tests {
         let block = ContentBlock::ToolResult {
             tool_use_id: "tu_456".to_string(),
             content: "not found".to_string(),
+            images: Vec::new(),
             is_error: Some(true),
         };
         let json = serde_json::to_value(&block).unwrap();

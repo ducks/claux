@@ -235,6 +235,7 @@ pub fn repair_history(messages: Vec<Message>) -> Vec<Message> {
     let synthetic = |id: &str| ContentBlock::ToolResult {
         tool_use_id: id.to_string(),
         content: LOST_RESULT.to_string(),
+        images: Vec::new(),
         is_error: Some(true),
     };
 
@@ -265,6 +266,7 @@ pub fn repair_history(messages: Vec<Message>) -> Vec<Message> {
                     ContentBlock::ToolResult {
                         tool_use_id,
                         content,
+                        images,
                         is_error,
                     } => {
                         let matched =
@@ -277,6 +279,7 @@ pub fn repair_history(messages: Vec<Message>) -> Vec<Message> {
                             kept.push(ContentBlock::ToolResult {
                                 tool_use_id: id,
                                 content: content.clone(),
+                                images: images.clone(),
                                 is_error: *is_error,
                             });
                         }
@@ -439,6 +442,7 @@ mod tests {
         Message::tool_results(vec![ContentBlock::ToolResult {
             tool_use_id: id.to_string(),
             content: "ok".to_string(),
+            images: Vec::new(),
             is_error: None,
         }])
     }
@@ -546,16 +550,19 @@ mod tests {
                 ContentBlock::ToolResult {
                     tool_use_id: "dup".to_string(),
                     content: "first".to_string(),
+                    images: Vec::new(),
                     is_error: None,
                 },
                 ContentBlock::ToolResult {
                     tool_use_id: "dup".to_string(),
                     content: "second".to_string(),
+                    images: Vec::new(),
                     is_error: None,
                 },
                 ContentBlock::ToolResult {
                     tool_use_id: "dup".to_string(),
                     content: "third, already answered".to_string(),
+                    images: Vec::new(),
                     is_error: None,
                 },
             ]),
