@@ -82,6 +82,7 @@ async fn response_output(mut response: reqwest::Response, secrets: &Secrets) -> 
         String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("Expected a UTF-8 response"))?;
     secrets.scrub(&mut content);
     Ok(ToolOutput {
+        images: Vec::new(),
         content,
         is_error: false,
         sub_agent: None,

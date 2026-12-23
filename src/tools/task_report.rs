@@ -114,7 +114,7 @@ impl Tool for TaskReportTool {
             return Ok(super::interrupted_output());
         }
         slot.report = Some(report);
-        Ok(ToolOutput { content: "Structured handoff recorded; this worker turn is ending. Verification and authorization remain coordinator-owned.".into(),is_error:false,sub_agent:None })
+        Ok(ToolOutput { images: Vec::new(), content: "Structured handoff recorded; this worker turn is ending. Verification and authorization remain coordinator-owned.".into(),is_error:false,sub_agent:None })
     }
 }
 

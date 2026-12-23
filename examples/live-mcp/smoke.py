@@ -78,7 +78,12 @@ provider = "fixture"
 model = "fixture"
 context_window = 32000
 ''')
-    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home/'config'), XDG_DATA_HOME=str(home/'data'), CLAUX_FIXTURE_KEY='local-only')
+    # Claux treats unlisted environment values as credentials. The caller's
+    # environment holds path values such as OLDPWD or GITHUB_WORKSPACE that
+    # prefix every scratch path, which would block the scripted Writes, so
+    # the run gets only what it needs.
+    inherited = {k: os.environ[k] for k in ('PATH', 'LANG', 'TERM') if k in os.environ}
+    env = dict(inherited, HOME=str(home), XDG_CONFIG_HOME=str(home/'config'), XDG_DATA_HOME=str(home/'data'), CLAUX_FIXTURE_KEY='local-only')
     try:
         result = subprocess.run([str(binary),'--config',str(config),'--trust-project','--bash-fs-policy','workspace_write','--permission-mode','bypass','--transcript',str(workspace/'trace.json'),'-p','Create and use a tool'],cwd=workspace,env=env,capture_output=True,text=True,timeout=45)
         assert result.returncode == 0, result.stderr

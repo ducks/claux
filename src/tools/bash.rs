@@ -227,6 +227,7 @@ impl BashTool {
             Err(e) => {
                 return Ok((
                     ToolOutput {
+                        images: Vec::new(),
                         sub_agent: None,
                         content: format!("Failed to execute command: {e}"),
                         is_error: true,
@@ -343,6 +344,7 @@ impl BashTool {
         };
         Ok((
             ToolOutput {
+                images: Vec::new(),
                 sub_agent: None,
                 content,
                 is_error,

@@ -35,6 +35,7 @@ impl Tool for ProposeCriteria {
             "Supply 1–6 nonempty outcomes of at most 500 characters each"
         );
         Ok(ToolOutput {
+            images: Vec::new(),
             content: self.summarize(&input),
             is_error: false,
             sub_agent: None,

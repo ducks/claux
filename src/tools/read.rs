@@ -37,7 +37,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file from the filesystem. Returns content with line numbers."
+        "Read a file from the filesystem. Returns content with line numbers. Image files (PNG, JPEG, GIF, WebP) are returned as viewable images instead of text."
     }
 
     fn input_schema(&self) -> Value {
@@ -96,6 +96,7 @@ fn read_file(
     let requested = expand_tilde(&params.file_path);
     if !requested.exists() {
         return Ok(ToolOutput {
+            images: Vec::new(),
             sub_agent: None,
             content: format!("File does not exist: {}", params.file_path),
             is_error: true,
@@ -107,10 +108,34 @@ fn read_file(
     };
     if !path.is_file() {
         return Ok(ToolOutput {
+            images: Vec::new(),
             sub_agent: None,
             content: format!("Not a file: {}", params.file_path),
             is_error: true,
         });
+    }
+
+    if let Some(media_type) = sniff_image(&path) {
+        return match crate::image_input::load_image(&path) {
+            Ok(source) => {
+                let size_kb = (source.data.len() as f64 / 1024.0 * 0.75).round() as u64;
+                Ok(ToolOutput {
+                    sub_agent: None,
+                    content: format!(
+                        "Read image: {} ({}, {} KB)",
+                        params.file_path, media_type, size_kb
+                    ),
+                    is_error: false,
+                    images: vec![source],
+                })
+            }
+            Err(error) => Ok(ToolOutput {
+                sub_agent: None,
+                content: format!("Failed to read image {}: {error}", params.file_path),
+                is_error: true,
+                images: Vec::new(),
+            }),
+        };
     }
 
     let reader = std::io::BufReader::new(std::fs::File::open(&path)?);
@@ -125,7 +150,21 @@ fn read_file(
             return Ok(interrupted_output());
         }
 
-        let line = line?;
+        let line = match line {
+            Ok(line) => line,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Ok(ToolOutput {
+                    images: Vec::new(),
+                    sub_agent: None,
+                    content: format!(
+                        "File is not valid UTF-8 text and is not a readable image format: {}",
+                        params.file_path
+                    ),
+                    is_error: true,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
         total_lines += 1;
         if total_lines < start {
             continue;
@@ -139,6 +178,7 @@ fn read_file(
 
     if total_lines < start {
         return Ok(ToolOutput {
+            images: Vec::new(),
             sub_agent: None,
             content: format!(
                 "Offset {} is beyond end of file ({} lines)",
@@ -150,6 +190,7 @@ fn read_file(
     }
 
     Ok(ToolOutput {
+        images: Vec::new(),
         sub_agent: None,
         content: result,
         is_error: false,
@@ -163,6 +204,15 @@ pub fn expand_tilde(path: &str) -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from(path)
+}
+
+/// Detect an image file from its magic bytes before any line-based reading.
+fn sniff_image(path: &std::path::Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut buf = [0u8; 12];
+    let mut file = std::fs::File::open(path).ok()?;
+    let read = file.read(&mut buf).ok()?;
+    crate::image_input::detect_media_type(&buf[..read])
 }
 
 #[cfg(test)]
@@ -219,6 +269,44 @@ mod tests {
         assert!(result.content.contains("line 3"));
         assert!(result.content.contains("line 4"));
         assert!(!result.content.contains("line 5"));
+    }
+
+    #[tokio::test]
+    async fn read_image_file_returns_encoded_image() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(b"\x89PNG\r\n\x1a\nfake png bytes").unwrap();
+
+        let result = tool()
+            .execute(
+                json!({"file_path": tmp.path().to_str().unwrap()}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(!result.is_error);
+        assert_eq!(result.images.len(), 1);
+        assert_eq!(result.images[0].media_type, "image/png");
+        assert_eq!(result.images[0].source_type, "base64");
+        assert!(result.content.contains("Read image"));
+    }
+
+    #[tokio::test]
+    async fn binary_non_image_gets_friendly_error() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&[0x00, 0xff, 0xfe, 0x00, 0x80]).unwrap();
+
+        let result = tool()
+            .execute(
+                json!({"file_path": tmp.path().to_str().unwrap()}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.is_error);
+        assert!(result.content.contains("not valid UTF-8"));
+        assert!(result.images.is_empty());
     }
 
     #[tokio::test]

@@ -421,6 +421,7 @@ mod tests {
             Message::tool_results(vec![ContentBlock::ToolResult {
                 tool_use_id: "call".into(),
                 content: "result".into(),
+                images: Vec::new(),
                 is_error: None,
             }]),
             Message::assistant_text("done"),

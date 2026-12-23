@@ -113,6 +113,7 @@ impl Provider for AnthropicProvider {
             body["tools"] = json!(tools);
         }
 
+        nest_tool_result_images(&mut body);
         add_cache_breakpoints(&mut body);
 
         let mut request = self
@@ -162,6 +163,44 @@ impl Provider for AnthropicProvider {
         });
 
         Ok(ProviderStream::new(rx, stream_cancel).with_secret(self.api_key.expose()))
+    }
+}
+
+/// Rewrite tool_result blocks that carry images into Anthropic's nested
+/// content form: `content` becomes an array with the text first, then one
+/// image block per source. The flat `images` field exists only for our
+/// internal representation and cross-adapter reuse.
+fn nest_tool_result_images(body: &mut serde_json::Value) {
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return;
+    };
+    for message in messages.iter_mut() {
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let Some(images) = block.as_object_mut().and_then(|o| o.remove("images")) else {
+                continue;
+            };
+            let Some(sources) = images.as_array().filter(|a| !a.is_empty()) else {
+                continue;
+            };
+            let text = block
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let mut content = vec![json!({"type": "text", "text": text})];
+            content.extend(
+                sources
+                    .iter()
+                    .map(|source| json!({"type": "image", "source": source})),
+            );
+            block["content"] = json!(content);
+        }
     }
 }
 
@@ -235,6 +274,39 @@ mod tests {
         );
 
         assert_eq!(provider.api_url, "https://gateway.example/v1/messages");
+    }
+
+    #[test]
+    fn nests_tool_result_images_into_content_blocks() {
+        use crate::api::types::ImageSource;
+        let mut body = body_with(vec![Message::tool_results(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "tu_1".to_string(),
+                content: "Read image".to_string(),
+                images: vec![ImageSource {
+                    source_type: "base64".to_string(),
+                    media_type: "image/png".to_string(),
+                    data: "aGVsbG8=".to_string(),
+                }],
+                is_error: None,
+            },
+            ContentBlock::ToolResult {
+                tool_use_id: "tu_2".to_string(),
+                content: "plain".to_string(),
+                images: Vec::new(),
+                is_error: None,
+            },
+        ])]);
+        nest_tool_result_images(&mut body);
+
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["content"][0]["type"], "text");
+        assert_eq!(blocks[0]["content"][0]["text"], "Read image");
+        assert_eq!(blocks[0]["content"][1]["type"], "image");
+        assert_eq!(blocks[0]["content"][1]["source"]["media_type"], "image/png");
+        assert!(blocks[0].get("images").is_none());
+        // Image-free results keep the plain string content.
+        assert_eq!(blocks[1]["content"], "plain");
     }
     use crate::api::types::{ContentBlock, Message};
 
@@ -326,11 +398,13 @@ mod tests {
             ContentBlock::ToolResult {
                 tool_use_id: "tu_1".to_string(),
                 content: "one".to_string(),
+                images: Vec::new(),
                 is_error: None,
             },
             ContentBlock::ToolResult {
                 tool_use_id: "tu_2".to_string(),
                 content: "two".to_string(),
+                images: Vec::new(),
                 is_error: None,
             },
         ])]);

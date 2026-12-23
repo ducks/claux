@@ -10,7 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::error::{ApiFailure, ApiFailureKind};
 use super::provider::{Provider, ProviderStream};
 use super::stream::ApiEvent;
-use super::types::{ContentBlock, Message, MessageContent, ToolDefinition, Usage};
+use super::types::{
+    ContentBlock, Message, MessageContent, ToolDefinition, Usage, IMAGES_FROM_TOOLS_NOTE,
+};
 
 #[derive(Default)]
 struct ResponseCursor {
@@ -275,6 +277,7 @@ fn convert_messages(messages: &[Message], continuation: bool) -> Vec<Value> {
                     }
                 }
 
+                let mut tool_result_images = Vec::new();
                 for block in blocks {
                     match block {
                         ContentBlock::ToolUse {
@@ -300,6 +303,7 @@ fn convert_messages(messages: &[Message], continuation: bool) -> Vec<Value> {
                         ContentBlock::ToolResult {
                             tool_use_id,
                             content,
+                            images,
                             ..
                         } => {
                             input.push(json!({
@@ -307,9 +311,26 @@ fn convert_messages(messages: &[Message], continuation: bool) -> Vec<Value> {
                                 "call_id": tool_use_id,
                                 "output": content,
                             }));
+                            // Function outputs are text-only here; deliver
+                            // tool images in a follow-up user item.
+                            tool_result_images.extend(images.iter().map(|source| {
+                                json!({
+                                    "type": "input_image",
+                                    "image_url": format!(
+                                        "data:{};base64,{}",
+                                        source.media_type, source.data
+                                    ),
+                                })
+                            }));
                         }
                         _ => {}
                     }
+                }
+                if !tool_result_images.is_empty() {
+                    let mut content =
+                        vec![json!({"type": "input_text", "text": IMAGES_FROM_TOOLS_NOTE})];
+                    content.extend(tool_result_images);
+                    input.push(json!({"role": "user", "content": content}));
                 }
             }
         }
@@ -529,6 +550,27 @@ mod tests {
     }
 
     #[test]
+    fn attaches_tool_result_images_as_followup_input_item() {
+        let messages = vec![Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_use_id: "call_9".to_string(),
+            content: "Read image".to_string(),
+            images: vec![ImageSource {
+                source_type: "base64".to_string(),
+                media_type: "image/gif".to_string(),
+                data: "aGVsbG8=".to_string(),
+            }],
+            is_error: None,
+        }])];
+        let input = convert_messages(&messages, false);
+        assert_eq!(input[0]["type"], "function_call_output");
+        assert_eq!(input[1]["role"], "user");
+        let content = input[1]["content"].as_array().unwrap();
+        assert_eq!(content[0]["text"], IMAGES_FROM_TOOLS_NOTE);
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "data:image/gif;base64,aGVsbG8=");
+    }
+
+    #[test]
     fn continuation_sends_only_function_outputs() {
         let messages = vec![
             Message::assistant_blocks(vec![ContentBlock::ToolUse {
@@ -539,6 +581,7 @@ mod tests {
             Message::tool_results(vec![ContentBlock::ToolResult {
                 tool_use_id: "call_1".to_string(),
                 content: "contents".to_string(),
+                images: Vec::new(),
                 is_error: None,
             }]),
         ];
@@ -715,6 +758,7 @@ mod tests {
                 Message::tool_results(vec![ContentBlock::ToolResult {
                     tool_use_id: "call_1".to_string(),
                     content: "contents".to_string(),
+                    images: Vec::new(),
                     is_error: None,
                 }]),
             ],

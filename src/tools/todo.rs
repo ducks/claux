@@ -209,6 +209,7 @@ impl Tool for TodoWriteTool {
         }
 
         Ok(ToolOutput {
+            images: Vec::new(),
             sub_agent: None,
             content: summary,
             is_error: false,
