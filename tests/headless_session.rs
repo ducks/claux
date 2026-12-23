@@ -195,7 +195,12 @@ fn secrets_are_filtered_before_the_next_model_request_and_transcript() {
         }
         bodies
     });
+    // Values outside the allow list above are protected, and the scratch
+    // path sits under the caller's TMPDIR (and similar path variables), so
+    // an inherited environment would block the fixture Read and Write.
     let output = Command::new(env!("CARGO_BIN_EXE_claux"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .current_dir(home)
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
