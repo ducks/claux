@@ -715,6 +715,10 @@ impl Engine {
         }
     }
 
+    pub(crate) fn tool_summary(&self, name: &str, input: &serde_json::Value) -> String {
+        self.tools.summarize(name, input)
+    }
+
     pub fn jobs(&self) -> std::sync::Arc<crate::tools::jobs::JobManager> {
         self.tools.jobs.clone()
     }
@@ -1955,7 +1959,7 @@ impl Engine {
                             }
                         }
                         self.fire_hook(&HookTrigger::OnToolStart).await;
-                        let summary = self.tools.summarize(&name, &input);
+                        let summary = self.tool_summary(&name, &input);
                         let _ = tx
                             .send(StreamEvent::ToolStart {
                                 name: name.clone(),

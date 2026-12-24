@@ -175,6 +175,69 @@ impl ChatApp {
         });
     }
 
+    fn restore_history(&mut self, engine: &Engine) {
+        use crate::api::{types::MessageContent, ContentBlock};
+
+        let mut pending = std::collections::HashMap::new();
+        for msg in engine.messages() {
+            let blocks = match &msg.content {
+                MessageContent::Text(text) => {
+                    if !text.trim().is_empty() {
+                        self.add_message(&msg.role, text);
+                    }
+                    continue;
+                }
+                MessageContent::Blocks(blocks) => blocks,
+            };
+            let mut text = Vec::new();
+            for block in blocks {
+                match block {
+                    ContentBlock::Text { text: t } => text.push(t.clone()),
+                    ContentBlock::Image { source } => {
+                        text.push(format!("[attached {} image]", source.media_type))
+                    }
+                    ContentBlock::Reasoning { .. } => {}
+                    ContentBlock::ToolUse { id, name, input } => {
+                        self.flush_history_text(&msg.role, &mut text);
+                        pending.insert(id, self.messages.len());
+                        let summary = engine.tool_summary(name, input);
+                        self.add_tool_with_input(name, &summary, input, ToolStatus::Queued);
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } => {
+                        if let Some(idx) = pending.remove(tool_use_id) {
+                            self.finish_tool(idx, content, is_error.unwrap_or(false));
+                        }
+                    }
+                }
+            }
+            self.flush_history_text(&msg.role, &mut text);
+        }
+    }
+
+    fn flush_history_text(&mut self, role: &str, parts: &mut Vec<String>) {
+        if parts.iter().any(|part| !part.trim().is_empty()) {
+            self.add_message(role, &parts.join("\n"));
+        }
+        parts.clear();
+    }
+
+    fn finish_tool(&mut self, idx: usize, content: &str, is_error: bool) {
+        self.set_tool_output_at(idx, content);
+        self.set_tool_status_at(
+            idx,
+            if is_error {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Success
+            },
+        );
+    }
+
     pub fn clear_display(&mut self) {
         self.messages.clear();
         self.messages_rev += 1;
@@ -658,7 +721,7 @@ async fn run_session(
     // pairing) before the engine sends them anywhere.
     let (existing_messages, recovered) = db.get_messages_with_recovery(session_id)?;
     let existing_messages = crate::session::repair_history(existing_messages);
-    engine.set_messages(existing_messages.clone());
+    engine.set_messages(existing_messages);
     engine
         .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
         .await?;
@@ -671,25 +734,7 @@ async fn run_session(
         engine.context_status()
     );
 
-    // Show existing messages in the UI
-    for msg in &existing_messages {
-        let role = &msg.role;
-        let content = match &msg.content {
-            crate::api::types::MessageContent::Text(t) => t.clone(),
-            crate::api::types::MessageContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|b| match b {
-                    crate::api::ContentBlock::Text { text } => Some(text.clone()),
-                    crate::api::ContentBlock::Image { source } => {
-                        Some(format!("[attached {} image]", source.media_type))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-        app.add_message(role, &content);
-    }
+    app.restore_history(engine);
 
     if recovered > 0 {
         app.add_message("system", &format!("Recovered {recovered} unreadable message(s) as placeholders. Original rows remain in the database."));
@@ -1299,18 +1344,13 @@ async fn drive_streaming<B: ratatui::backend::Backend>(
                         }
                         StreamEvent::ToolFinished { index, is_error, content } => {
                             if let Some(&idx) = batch_tools.get(index) {
-                                app.set_tool_output_at(idx, &content);
-                                app.set_tool_status_at(idx, if is_error { ToolStatus::Error } else { ToolStatus::Success });
+                                app.finish_tool(idx, &content, is_error);
                             }
                             app.refresh_tool_activity(&batch_tools);
                         }
                         StreamEvent::ToolResult { is_error, content } => {
                             if let Some(idx) = running_tools.pop_front() {
-                                app.set_tool_output_at(idx, &content);
-                                app.set_tool_status_at(
-                                    idx,
-                                    if is_error { ToolStatus::Error } else { ToolStatus::Success },
-                                );
+                                app.finish_tool(idx, &content, is_error);
                             }
                             app.refresh_tool_activity(&batch_tools);
                             terminal.draw(|f| ui::draw_chat(f, app))?;
@@ -2083,6 +2123,68 @@ mod turn_tests {
     struct ScriptedKeys(std::collections::VecDeque<KeyEvent>);
 
     struct ScriptedEvents(std::collections::VecDeque<Event>);
+
+    #[test]
+    fn reopening_chat_restores_tool_rows_without_empty_sender_labels() {
+        use crate::api::{ContentBlock, Message};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("sessions.db")).unwrap();
+        db.create_session("s", "test", None, None).unwrap();
+        let call = |id: &str| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": id}),
+        };
+        let result = |id: &str, content: &str, failed| ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: content.into(),
+            images: vec![],
+            is_error: Some(failed),
+        };
+        let messages = [
+            Message::user("check files"),
+            Message::assistant_blocks(vec![
+                ContentBlock::Reasoning {
+                    text: Some("hidden".into()),
+                    details: vec![],
+                },
+                call("a.rs"),
+                call("b.rs"),
+            ]),
+            Message::tool_results(vec![
+                result("b.rs", "missing file", true),
+                result("a.rs", "file contents", false),
+            ]),
+            Message::assistant_text("done"),
+        ];
+        db.save_conversation("s", &messages, None, &[]).unwrap();
+        let mut engine = scripted_engine(vec![], None, PermissionMode::Default);
+        engine.set_messages(crate::session::repair_history(
+            db.get_messages("s").unwrap(),
+        ));
+        let mut app = ChatApp::new("test-model", Theme::dark());
+        app.restore_history(&engine);
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| ui::draw_chat(f, &mut app)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert_eq!(screen.matches("● You").count(), 1, "{screen}");
+        assert_eq!(screen.matches("● test-model").count(), 1, "{screen}");
+        assert!(!screen.contains("hidden"));
+        for text in [
+            "check files",
+            "● Read a.rs",
+            "file contents",
+            "✗ Read b.rs",
+            "missing file",
+            "done",
+        ] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        assert!(
+            matches!(&app.messages[1], ChatMessage::Tool { output, .. } if output == "file contents")
+        );
+    }
 
     #[test]
     fn save_failure_remains_visible_until_real_database_retry_succeeds() {
