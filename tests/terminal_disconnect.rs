@@ -231,13 +231,12 @@ impl TuiProcess {
     }
 }
 
-#[test]
-fn tui_can_list_and_start_managed_tasks() {
-    let fixture = tempfile::tempdir().unwrap();
+fn open_chat(fixture: &tempfile::TempDir, extra_config: &str) -> TuiProcess {
     let config = fixture.path().join("config.toml");
     std::fs::write(
         &config,
-        r#"
+        format!(
+            r#"
 default_model = "test"
 [providers.fixture]
 type = "openai"
@@ -247,7 +246,9 @@ api_key_env = "CLAUX_TEST_KEY"
 provider = "fixture"
 model = "fixture-model"
 context_window = 32000
-"#,
+{extra_config}
+"#
+        ),
     )
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_claux"));
@@ -264,6 +265,32 @@ context_window = 32000
     process.wait_for_output(b"Name:");
     process.master.as_mut().unwrap().write_all(b"\r").unwrap();
     process.wait_for_output(b"/help for commands");
+    process
+}
+
+#[test]
+fn mcp_stderr_does_not_overwrite_the_chat() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut process = open_chat(
+        &fixture,
+        r#"
+[[mcp_servers]]
+name = "noisy"
+command = "sh"
+args = ["-c", "echo MCP_STDERR_MARKER >&2; touch server-started; exit 1"]
+"#,
+    );
+    assert!(process._storage.path().join("server-started").exists());
+    assert!(!String::from_utf8_lossy(&process.output).contains("MCP_STDERR_MARKER"));
+    process.master.as_mut().unwrap().write_all(b"\x04").unwrap();
+    process.wait_for_output(b"Failed to connect to MCP server 'noisy'");
+    assert!(process.assert_exits().success());
+}
+
+#[test]
+fn tui_can_list_and_start_managed_tasks() {
+    let fixture = tempfile::tempdir().unwrap();
+    let mut process = open_chat(&fixture, "");
     process
         .master
         .as_mut()
