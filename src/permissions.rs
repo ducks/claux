@@ -443,6 +443,26 @@ fn typed_subcommand(
     words: &[String],
     allowed: &[&str],
 ) -> Option<BashCommandType> {
+    // These options can redirect output, start helpers, or change the project
+    // or build configuration. Keep them out of a plain subcommand grant.
+    let sensitive: &[&str] = match executable {
+        "git" => &["--output", "--ext-diff", "--textconv", "--exec-path"],
+        "cargo" => &[
+            "--config",
+            "--manifest-path",
+            "--target-dir",
+            "--out-dir",
+            "--artifact-dir",
+        ],
+        "go" => &["-exec", "-toolexec", "-overlay", "-modfile", "-o"],
+        _ => &[],
+    };
+    if words.iter().skip(2).any(|word| {
+        let flag = word.split('=').next().unwrap_or_default();
+        sensitive.contains(&flag)
+    }) {
+        return None;
+    }
     // Do not skip flags here: many command-level options consume the next word.
     // Mistaking an option value for a subcommand would silently broaden a grant.
     let subcommand = words.get(1)?;
@@ -502,12 +522,11 @@ fn test_runner_type(words: &[String], prefix: Option<&str>) -> Option<BashComman
 }
 
 fn make_command_type(words: &[String]) -> Option<BashCommandType> {
-    // Like command subcommands, targets after options are ambiguous because
-    // flags such as `-f` consume their following word.
-    let target = words.get(1)?;
-    if target.starts_with('-') || target.contains('=') {
+    // Every additional word can be another goal, a variable override,
+    // or an option selecting a different makefile or working directory.
+    let [_, target] = words else {
         return None;
-    }
+    };
     [
         "check", "ci", "fmt", "format", "lint", "spec", "test", "verify",
     ]
@@ -522,7 +541,10 @@ fn nested_command_type(
 ) -> Option<BashCommandType> {
     let command_index = words.iter().position(|word| word == command_flag)?;
     let nested_words = if command_flag == "--run" {
-        shlex::split(words.get(command_index + 1)?)?
+        let [script] = words.get(command_index + 1..)? else {
+            return None;
+        };
+        shlex::split(script)?
     } else {
         words.get(command_index + 1..)?.to_vec()
     };
@@ -1225,6 +1247,51 @@ mod tests {
                 "nix-shell:nix-shell\u{1f}shell.nix:cargo:test".to_string()
             )
         );
+    }
+
+    #[test]
+    fn extra_targets_and_execution_overrides_require_separate_grants() {
+        let mut checker = PermissionChecker::new(PermissionMode::Default);
+        for (base, variant) in [
+            ("make test", "make test release"),
+            ("make test", "make test -f alternate.mk"),
+            ("make test", "make test SHELL=other"),
+            ("git diff", "git diff --output=patch"),
+            ("git log", "git log --ext-diff"),
+            ("cargo test", "cargo test --config other.toml"),
+            (
+                "cargo check",
+                "cargo check --manifest-path=other/Cargo.toml",
+            ),
+            ("go test", "go test -exec helper"),
+            (
+                "nix-shell --run 'make test'",
+                "nix-shell --run 'make test release'",
+            ),
+            (
+                "nix-shell --run 'make test'",
+                "nix-shell --run 'make test' --run other",
+            ),
+        ] {
+            checker.always_allow_command_type(&bash_command_type(base).unwrap().key);
+            assert!(matches!(
+                checker.check("Bash", &json!({"command":base}), false),
+                PermissionResult::Allow
+            ));
+            assert_eq!(bash_command_type(variant), None, "{variant}");
+            assert!(
+                matches!(
+                    checker.check("Bash", &json!({"command":variant}), false),
+                    PermissionResult::Ask { .. }
+                ),
+                "{variant}"
+            );
+        }
+        checker.toggle_auto();
+        assert!(matches!(
+            checker.check("Bash", &json!({"command":"make test release"}), false),
+            PermissionResult::Ask { .. }
+        ));
     }
 
     #[test]
