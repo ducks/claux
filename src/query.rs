@@ -2577,7 +2577,11 @@ impl Engine {
                     content: format!("Permission denied: {reason}"),
                     is_error: true,
                 },
-                PermissionResult::Ask { message, diff } => {
+                PermissionResult::Ask {
+                    reason,
+                    message,
+                    diff,
+                } => {
                     if !interactive && name == "SecretFetch" {
                         crate::tools::ToolOutput {
                             images: Vec::new(),
@@ -2597,6 +2601,8 @@ impl Engine {
                             is_error: true,
                         }
                     } else {
+                        let message =
+                            reason.summary(self.permissions.mode(), name, input, &message);
                         self.ask_permission(name, input, message, diff, (idx, tx), cancel)
                             .await
                     }
@@ -2690,6 +2696,7 @@ impl Engine {
                 );
             }
             result = PermissionResult::Ask {
+                reason: crate::permissions::AskReason::PerRequest,
                 message: self.tools.summarize(tool_name, input),
                 diff: None,
             };
@@ -2773,7 +2780,10 @@ impl Engine {
         match self.decide_permission("Bash", &input, false).await {
             PermissionResult::Allow => {}
             PermissionResult::Deny(reason) => anyhow::bail!("Denied: {reason}"),
-            PermissionResult::Ask { message, .. } => {
+            PermissionResult::Ask {
+                reason, message, ..
+            } => {
+                let message = reason.summary(self.permissions.mode(), "Bash", &input, &message);
                 let tx = chat.context("Bash requires interactive approval")?;
                 self.fire_hook(&HookTrigger::OnPermissionRequest).await;
                 let (respond, rx) = oneshot::channel();

@@ -156,11 +156,46 @@ impl PermissionMode {
     }
 }
 
+/// Only fixed descriptions reach the UI. Rules and hook output can contain secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskReason {
+    Mode,
+    Rule,
+    Hook,
+    PerRequest,
+}
+
+impl AskReason {
+    pub fn summary(
+        self,
+        mode: PermissionMode,
+        tool: &str,
+        input: &serde_json::Value,
+        message: &str,
+    ) -> String {
+        let why = match self {
+            Self::Hook => "permission hook requires approval",
+            Self::Rule => "configured ask rule",
+            Self::PerRequest => "approval required each time",
+            Self::Mode if mode == PermissionMode::Auto => "outside automatic approval",
+            Self::Mode if tool == "Bash" => {
+                match input["command"].as_str().and_then(bash_command_type) {
+                    Some(_) => "no matching family grant",
+                    None => "no matching exact grant",
+                }
+            }
+            Self::Mode => "mode requires approval",
+        };
+        format!("[{} · {why}] {message}", mode.as_str())
+    }
+}
+
 /// Result of a permission check.
 pub enum PermissionResult {
     Allow,
     Deny(String),
     Ask {
+        reason: AskReason,
         message: String,
         diff: Option<String>,
     },
@@ -612,10 +647,7 @@ pub fn apply_hook_verdicts(
         .iter()
         .any(|(_, decision, _)| *decision == HookDecision::Ask)
     {
-        return match result {
-            PermissionResult::Ask { .. } => result,
-            _ => PermissionChecker::ask_for(tool_name, input),
-        };
+        return PermissionChecker::ask_for(tool_name, input, AskReason::Hook);
     }
     if verdicts
         .iter()
@@ -697,11 +729,16 @@ impl PermissionChecker {
     }
 
     /// The prompt a tool call would show if it needed confirmation.
-    pub(crate) fn ask_for(tool_name: &str, input: &serde_json::Value) -> PermissionResult {
+    pub(crate) fn ask_for(
+        tool_name: &str,
+        input: &serde_json::Value,
+        reason: AskReason,
+    ) -> PermissionResult {
         match tool_name {
             "Bash" => {
                 let cmd = input["command"].as_str().unwrap_or("");
                 PermissionResult::Ask {
+                    reason,
                     message: format!("bash{}: {}", background_hint(input), truncate(cmd, 80)),
                     diff: None,
                 }
@@ -709,6 +746,7 @@ impl PermissionChecker {
             "Write" => {
                 let path = input["file_path"].as_str().unwrap_or("?");
                 PermissionResult::Ask {
+                    reason,
                     message: format!("write: {path}"),
                     diff: None,
                 }
@@ -723,6 +761,7 @@ impl PermissionChecker {
                     None
                 };
                 PermissionResult::Ask {
+                    reason,
                     message: format!("edit: {path}"),
                     diff,
                 }
@@ -730,11 +769,13 @@ impl PermissionChecker {
             "WebFetch" => {
                 let url = input["url"].as_str().unwrap_or("?");
                 PermissionResult::Ask {
+                    reason,
                     message: format!("fetch: {url}"),
                     diff: None,
                 }
             }
             _ => PermissionResult::Ask {
+                reason,
                 message: tool_name.to_string(),
                 diff: None,
             },
@@ -803,7 +844,7 @@ impl PermissionChecker {
         // auto-allow; configured allow rules skip the prompt the mode would
         // show. Plan mode's write denial still applies to allow rules.
         if PermissionRules::first_match(&self.rules.ask, tool_name, input).is_some() {
-            return Self::ask_for(tool_name, input);
+            return Self::ask_for(tool_name, input, AskReason::Rule);
         }
         if PermissionRules::first_match(&self.rules.allow, tool_name, input).is_some()
             && (is_read_only || self.mode != PermissionMode::Plan)
@@ -828,6 +869,7 @@ impl PermissionChecker {
                 } else if tool_name == "Bash" {
                     let cmd = input["command"].as_str().unwrap_or("");
                     PermissionResult::Ask {
+                        reason: AskReason::Mode,
                         message: format!(
                             "Allow bash{}: {}?",
                             background_hint(input),
@@ -840,6 +882,7 @@ impl PermissionChecker {
                     // Agent, MCP, and future mutating tools retain an explicit
                     // permission boundary.
                     PermissionResult::Ask {
+                        reason: AskReason::Mode,
                         message: tool_name.to_string(),
                         diff: None,
                     }
@@ -856,65 +899,16 @@ impl PermissionChecker {
                     // Unknown Bash, MCP, and future mutating tools retain an
                     // explicit permission boundary. This keeps Auto narrower
                     // than Bypass as the tool surface grows.
-                    Self::ask_for(tool_name, input)
+                    Self::ask_for(tool_name, input, AskReason::Mode)
                 }
             }
 
             PermissionMode::Default => {
-                if is_read_only {
-                    // Local inspection is safe and must also work for
-                    // non-interactive sub-agents. Network reads retain a
-                    // prompt boundary because they disclose request data.
-                    if tool_name == "WebFetch" {
-                        let url = input["url"].as_str().unwrap_or("?");
-                        PermissionResult::Ask {
-                            message: format!("fetch: {url}"),
-                            diff: None,
-                        }
-                    } else {
-                        PermissionResult::Allow
-                    }
+                // Network reads disclose request data.
+                if is_read_only && tool_name != "WebFetch" {
+                    PermissionResult::Allow
                 } else {
-                    match tool_name {
-                        "Bash" => {
-                            let cmd = input["command"].as_str().unwrap_or("");
-                            PermissionResult::Ask {
-                                message: format!(
-                                    "bash{}: {}",
-                                    background_hint(input),
-                                    truncate(cmd, 80)
-                                ),
-                                diff: None,
-                            }
-                        }
-                        "Write" => {
-                            let path = input["file_path"].as_str().unwrap_or("?");
-                            PermissionResult::Ask {
-                                message: format!("write: {path}"),
-                                diff: None,
-                            }
-                        }
-                        "Edit" => {
-                            let path = input["file_path"].as_str().unwrap_or("?");
-                            let old_string = input["old_string"].as_str().unwrap_or("");
-                            let new_string = input["new_string"].as_str().unwrap_or("");
-
-                            let diff = if !old_string.is_empty() && !new_string.is_empty() {
-                                Some(generate_diff(old_string, new_string, path))
-                            } else {
-                                None
-                            };
-
-                            PermissionResult::Ask {
-                                message: format!("edit: {path}"),
-                                diff,
-                            }
-                        }
-                        _ => PermissionResult::Ask {
-                            message: tool_name.to_string(),
-                            diff: None,
-                        },
-                    }
+                    Self::ask_for(tool_name, input, AskReason::Mode)
                 }
             }
         }
@@ -1308,10 +1302,48 @@ mod tests {
     }
 
     #[test]
+    fn explanations_distinguish_grants_rules_and_hooks() {
+        let input = json!({"command":"cargo test"});
+        let mode = PermissionMode::Default;
+        let checker = PermissionChecker::new(mode);
+        let describe = |result, input: &serde_json::Value| {
+            let PermissionResult::Ask {
+                reason, message, ..
+            } = result
+            else {
+                panic!("expected prompt")
+            };
+            reason.summary(mode, "Bash", input, &message)
+        };
+        assert!(describe(checker.check("Bash", &input, false), &input)
+            .contains("default · no matching family grant"));
+        let exact = json!({"command":"echo hello"});
+        assert!(describe(checker.check("Bash", &exact, false), &exact)
+            .contains("no matching exact grant"));
+        let mut checker = checker.with_rules(rules(&[], &[], &["Bash(cargo *)"]));
+        assert!(
+            describe(checker.check("Bash", &input, false), &input).contains("configured ask rule")
+        );
+        checker.always_allow_command_type("cargo:test");
+        let result = apply_hook_verdicts(
+            "Bash",
+            &input,
+            checker.check("Bash", &input, false),
+            &[("name".into(), HookDecision::Ask, Some("sensitive".into()))],
+        );
+        let text = describe(result, &input);
+        assert!(text.contains("permission hook"));
+        assert!(!text.contains("sensitive"));
+        assert!(AskReason::Mode
+            .summary(PermissionMode::Auto, "Bash", &exact, "bash")
+            .contains("auto · outside automatic approval"));
+    }
+
+    #[test]
     fn ask_summary_contains_command() {
         let checker = PermissionChecker::new(PermissionMode::Default);
         let input = json!({"command": "cargo test"});
-        if let PermissionResult::Ask { message, diff: _ } = checker.check("Bash", &input, false) {
+        if let PermissionResult::Ask { message, .. } = checker.check("Bash", &input, false) {
             assert!(message.contains("cargo test"));
         } else {
             panic!("expected Ask");
@@ -1322,7 +1354,7 @@ mod tests {
     fn ask_summary_contains_file_path() {
         let checker = PermissionChecker::new(PermissionMode::Default);
         let input = json!({"file_path": "/home/ducks/important.rs"});
-        if let PermissionResult::Ask { message, diff: _ } = checker.check("Edit", &input, false) {
+        if let PermissionResult::Ask { message, .. } = checker.check("Edit", &input, false) {
             assert!(message.contains("important.rs"));
         } else {
             panic!("expected Ask");
@@ -1338,7 +1370,7 @@ mod tests {
             "new_string": "let x = 2"
         });
 
-        if let PermissionResult::Ask { message, diff } = checker.check("Edit", &input, false) {
+        if let PermissionResult::Ask { message, diff, .. } = checker.check("Edit", &input, false) {
             assert!(message.contains("src/main.rs"));
             assert!(
                 diff.is_some(),
@@ -1358,7 +1390,7 @@ mod tests {
         let checker = PermissionChecker::new(PermissionMode::Default);
         let input = json!({"file_path": "src/main.rs"});
 
-        if let PermissionResult::Ask { message, diff } = checker.check("Edit", &input, false) {
+        if let PermissionResult::Ask { message, diff, .. } = checker.check("Edit", &input, false) {
             assert!(message.contains("src/main.rs"));
             assert!(
                 diff.is_none(),
@@ -1569,7 +1601,7 @@ mod tests {
             PermissionResult::Ask { .. }
         ));
         // allow clears ask
-        let ask = PermissionChecker::ask_for("Bash", &input);
+        let ask = PermissionChecker::ask_for("Bash", &input, AskReason::Mode);
         assert!(matches!(
             apply_hook_verdicts("Bash", &input, ask, &[verdict(HookDecision::Allow)]),
             PermissionResult::Allow
@@ -1596,7 +1628,8 @@ mod tests {
         let checker = PermissionChecker::new(PermissionMode::Default);
         let input = json!({"url": "https://example.com/api"});
 
-        if let PermissionResult::Ask { message, diff } = checker.check("WebFetch", &input, true) {
+        if let PermissionResult::Ask { message, diff, .. } = checker.check("WebFetch", &input, true)
+        {
             assert!(message.contains("https://example.com/api"));
             assert!(diff.is_none());
         } else {
