@@ -484,8 +484,10 @@ mod tests {
 
     #[test]
     fn model_launched_worker_has_only_read_only_tools() -> anyhow::Result<()> {
-        let mut config = crate::config::Config::default();
-        config.managed_read_only = true;
+        let config = crate::config::Config {
+            managed_read_only: true,
+            ..Default::default()
+        };
         let resolved = config.default_resolved_model()?;
         let mut registry = ToolRegistry::without_agent_for_tests();
         registry.configure_managed_tasks(&config, &resolved)?;
@@ -556,8 +558,10 @@ mod tests {
     async fn live_mcp_stdio_round_trip_and_reload() {
         use crate::config::{Config, McpServerConfig, ProjectTrust};
         let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.project_trust = Some(ProjectTrust::for_test(dir.path().to_path_buf(), false));
+        let mut config = Config {
+            project_trust: Some(ProjectTrust::for_test(dir.path().to_path_buf(), false)),
+            ..Default::default()
+        };
         config.mcp_servers.push(McpServerConfig {
             name: "local-slug".into(),
             command: "python3".into(),
@@ -653,8 +657,10 @@ mod tests {
             r#"{"mcpServers":{"local":{"command":"version-one"}}}"#,
         )
         .unwrap();
-        let mut config = Config::default();
-        config.project_trust = Some(ProjectTrust::for_test(dir.path().to_path_buf(), false));
+        let mut config = Config {
+            project_trust: Some(ProjectTrust::for_test(dir.path().to_path_buf(), false)),
+            ..Default::default()
+        };
         let mut reg = ToolRegistry::without_agent_for_tests();
         reg.configure_live_mcp(&config);
         assert!(reg.live_mcp_config("local").is_err());

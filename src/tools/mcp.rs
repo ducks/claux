@@ -11,6 +11,8 @@ use rmcp::{
 };
 use serde_json::Value;
 use std::future::Future;
+use std::io::IsTerminal;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
@@ -407,7 +409,13 @@ async fn connect_server_inner(
         }
     }
     command.envs(&config.env);
-    let transport = TokioChildProcess::new(command)
+    // rmcp inherits stderr by default, bypassing deferred TUI diagnostics.
+    let mut builder = TokioChildProcess::builder(command);
+    if crate::logging::TuiLogs::active() && std::io::stderr().is_terminal() {
+        builder = builder.stderr(Stdio::null());
+    }
+    let (transport, _) = builder
+        .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to start MCP server '{}': {e}", config.name))?;
 
     let mut client_info = ClientInfo::default();

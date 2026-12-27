@@ -17,7 +17,7 @@ async fn configured_timeouts_reach_every_provider_and_keep_cancellation() {
             let server = tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = [0; 8192];
-                socket.read(&mut bytes).await.unwrap();
+                assert!(socket.read(&mut bytes).await.unwrap() > 0);
                 if send_headers {
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
                     socket.flush().await.unwrap();

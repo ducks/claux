@@ -78,6 +78,10 @@ impl Write for LogWriter {
 pub struct TuiLogs;
 
 impl TuiLogs {
+    pub fn active() -> bool {
+        LOGS.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
     pub fn defer() -> Self {
         LOGS.lock().unwrap_or_else(|e| e.into_inner()).active = true;
         Self

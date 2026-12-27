@@ -418,12 +418,13 @@ mod tests {
         let new = dir.path().join("new.txt");
         fs::write(&old, "").unwrap();
         fs::write(&new, "").unwrap();
-        fs::File::open(&old)
-            .unwrap()
+        // Windows refuses set_modified on a read-only handle.
+        let writable =
+            |path: &std::path::Path| fs::OpenOptions::new().write(true).open(path).unwrap();
+        writable(&old)
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10))
             .unwrap();
-        fs::File::open(&new)
-            .unwrap()
+        writable(&new)
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20))
             .unwrap();
         let result = bounded(
@@ -431,9 +432,11 @@ mod tests {
             Default::default(),
             CancellationToken::new(),
         );
+        // Glob reports canonical paths: \\?\ and long names on Windows,
+        // /private/var on macOS.
         assert_eq!(
             result.content.lines().next().unwrap(),
-            new.to_string_lossy()
+            new.canonicalize().unwrap().to_string_lossy()
         );
         let denied = search(
             serde_json::from_value(json!({"pattern":"../**/*", "path":dir.path()})).unwrap(),
