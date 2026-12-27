@@ -237,13 +237,100 @@ impl BashCommandType {
 /// mutating, compound, redirected, or dynamically expanded commands retain
 /// exact-command approval.
 fn bash_command_type(command: &str) -> Option<BashCommandType> {
-    if command.contains(['\n', ';', '|', '&', '>', '<', '`'])
-        || command.contains("$(")
-        || command.contains("${")
-    {
+    if command.contains(['\n', '\r', '$', '`']) {
         return None;
     }
-    command_type_from_words(&shlex::split(command)?)
+    let words = shlex::split(command)?;
+    if command.contains([';', '|', '&', '>', '<']) {
+        // Only direct commands with literal arguments. Wrappers such as
+        // nix-shell --run may parse a quoted string as shell source again.
+        if !(matches!(words.first()?.as_str(), "rg" | "grep")
+            || (words.first()? == "cargo" && words.get(1)? == "test"))
+        {
+            return None;
+        }
+        if !only_quoted_operators(command) || words.iter().skip(1).any(|arg| arg.starts_with('-')) {
+            return None;
+        }
+    }
+    contextual_family(command, &words).or_else(|| command_type_from_words(&words))
+}
+
+/// shlex strips quotes, so inspect the original input before reusing a
+/// family. Decline ambiguous escapes and comments instead of interpreting them.
+fn only_quoted_operators(command: &str) -> bool {
+    let mut quote = None;
+    for ch in command.chars() {
+        match (quote, ch) {
+            (_, '\\' | '#') => return false,
+            (None, '\'' | '"') => quote = Some(ch),
+            (Some(q), _) if q == ch => quote = None,
+            (None, ';' | '|' | '&' | '>' | '<') => return false,
+            _ => {}
+        }
+    }
+    quote.is_none()
+}
+
+/// Recognize a small set of prefixes with unambiguous argument boundaries.
+/// Keep every prefix in both the grant key and the displayed scope.
+fn contextual_family(command: &str, words: &[String]) -> Option<BashCommandType> {
+    let mut rest = words;
+    if matches!(rest.first()?.as_str(), "env" | "command") {
+        rest = &rest[1..];
+    }
+    if matches!(
+        rest.first()?.as_str(),
+        "RUST_LOG=debug" | "RUST_LOG=info" | "RUST_BACKTRACE=1"
+    ) {
+        if words.first()? == "command" {
+            return None;
+        }
+        rest = &rest[1..];
+    }
+    let executable = rest.first()?.as_str();
+    let option = rest.get(1)?.as_str();
+    let has_option = matches!(
+        (executable, option),
+        ("cargo", "+stable" | "+beta" | "+nightly") | ("git", "--no-pager")
+    );
+    if rest.len() == words.len() && !has_option {
+        return None;
+    }
+    let action = rest.get(if has_option { 2 } else { 1 })?;
+    if !matches!(
+        (executable, action.as_str()),
+        ("cargo", "test" | "check" | "build") | ("git", "status")
+    ) {
+        return None;
+    }
+    let end = words.len() - rest.len() + 2 + usize::from(has_option);
+    let scope = words[..end].join(" ");
+    // Quoting an assignment can turn it into an executable name. Require
+    // literal prefixes and only allow simple filters or known flag forms.
+    let suffix = command.trim_start().strip_prefix(&scope)?;
+    if !suffix.is_empty() && !suffix.starts_with([' ', '\t']) {
+        return None;
+    }
+    for arg in &words[end..] {
+        let safe = match executable {
+            "cargo" => {
+                matches!(
+                    arg.as_str(),
+                    "--lib" | "--tests" | "--release" | "--quiet" | "-q"
+                ) || (!arg.starts_with('-')
+                    && arg
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':')))
+            }
+            "git" => matches!(arg.as_str(), "-s" | "--short" | "--branch" | "--porcelain"),
+            _ => false,
+        };
+        if !safe {
+            return None;
+        }
+    }
+    Some(BashCommandType::new(format!("context:{scope}"), scope))
 }
 
 /// Auto mode is intentionally broader than the reusable command families used
@@ -1269,6 +1356,79 @@ mod tests {
             ),
             PermissionResult::Ask { .. }
         ));
+    }
+
+    #[test]
+    fn contextual_grants_reuse_only_the_same_prefix() {
+        for (base, variant, different) in [
+            (
+                "cargo +stable test",
+                "cargo +stable test foo",
+                "cargo +nightly test",
+            ),
+            (
+                "git --no-pager status",
+                "git --no-pager status -s",
+                "git status",
+            ),
+            (
+                "RUST_LOG=debug cargo test",
+                "RUST_LOG=debug cargo test foo",
+                "RUST_LOG=info cargo test",
+            ),
+            (
+                "env RUST_BACKTRACE=1 cargo test",
+                "env RUST_BACKTRACE=1 cargo test foo",
+                "cargo test",
+            ),
+            (
+                "command cargo check",
+                "command cargo check --lib",
+                "command cargo build",
+            ),
+        ] {
+            let mut checker = PermissionChecker::new(PermissionMode::Default);
+            let family = bash_command_type(base).unwrap();
+            assert_eq!(family.label, base);
+            checker.always_allow_command_type(&family.key);
+            assert!(matches!(
+                checker.check("Bash", &json!({"command":variant}), false),
+                PermissionResult::Allow
+            ));
+            assert!(matches!(
+                checker.check("Bash", &json!({"command":different}), false),
+                PermissionResult::Ask { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn quoted_literals_are_distinct_from_shell_operators() {
+        for (command, key) in [
+            ("rg 'a|b' src", "rg"),
+            ("grep \"a;b\" file", "grep"),
+            ("cargo test 'a|b'", "cargo:test"),
+        ] {
+            assert_eq!(bash_command_type(command).unwrap().key, key);
+        }
+        for command in [
+            "rg 'x' | cat",
+            "rg 'a|b' > output",
+            "rg 'a|b",
+            "grep \"$(pwd)|b\" file",
+            "rg 'a|b' && other",
+            "nix-shell --run 'cargo test | other'",
+            "env PATH=bin cargo test",
+            "cargo +custom test",
+            "git -C path status",
+            "command RUST_LOG=debug cargo test",
+            "cargo test $FLAGS",
+            "cargo +stable test --config other.toml",
+            "'RUST_LOG=debug' cargo test",
+            "rg --pre helper 'a|b'",
+        ] {
+            assert_eq!(bash_command_type(command), None, "{command}");
+        }
     }
 
     #[test]
