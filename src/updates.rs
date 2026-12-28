@@ -30,8 +30,6 @@ impl Default for UpdateConfig {
             repository: "ducks/claux".into(),
             assets: [
                 ("linux-x86_64", "claux-linux-x86_64"),
-                ("macos-x86_64", "claux-macos-x86_64"),
-                ("macos-aarch64", "claux-macos-aarch64"),
                 ("windows-x86_64", "claux-windows-x86_64.exe"),
             ]
             .into_iter()
@@ -220,6 +218,7 @@ async fn download(
 
 async fn check(config: &UpdateConfig, client: &reqwest::Client) -> Result<Option<Available>> {
     config.validate()?;
+    let asset = config.asset()?;
     let bytes = download(
         client,
         &config.api_url(),
@@ -227,7 +226,7 @@ async fn check(config: &UpdateConfig, client: &reqwest::Client) -> Result<Option
         Duration::from_secs(10),
     )
     .await?;
-    select_release(serde_json::from_slice(&bytes)?, CURRENT, config.asset()?)
+    select_release(serde_json::from_slice(&bytes)?, CURRENT, asset)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -316,6 +315,7 @@ fn development_binary(path: &Path) -> bool {
 pub fn start(config: &UpdateConfig) -> Option<Background> {
     use std::io::IsTerminal;
     if !config.enabled
+        || config.asset().is_err()
         || std::env::var_os("CLAUX_NO_UPDATE_CHECK").is_some()
         || !std::io::stdin().is_terminal()
         || std::env::current_exe()
@@ -535,6 +535,23 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn default_assets_match_release_binaries() {
+        let assets = UpdateConfig::default().assets;
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets["linux-x86_64"], "claux-linux-x86_64");
+        assert_eq!(assets["windows-x86_64"], "claux-windows-x86_64.exe");
+    }
+
+    #[tokio::test]
+    async fn missing_platform_reports_local_update_instructions_before_download() {
+        let mut config = UpdateConfig::default();
+        config.assets.clear();
+        let expected = config.asset().unwrap_err().to_string();
+        let result = check(&config, &client().unwrap()).await;
+        assert_eq!(result.err().unwrap().to_string(), expected);
     }
 
     #[test]

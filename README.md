@@ -242,8 +242,9 @@ Installation verifies the release's SHA-256 checksum and runs the staged binary'
 new launches use the update. Checksums detect corruption; they are fetched from
 the same GitHub release and are not independent release signatures. Development
 builds and recognized package-manager paths must be updated through their build
-or package manager. Release binaries currently cover Linux x86-64 (glibc), macOS
-x86-64/ARM64, and Windows x86-64. Other targets require a source/package update.
+or package manager. Release binaries currently cover Linux x86-64 (glibc) and
+Windows x86-64. While macOS builds are paused, use `cargo install claux --force`
+to install or update on Intel and Apple Silicon Macs.
 Self-updating a Cargo installation does not update Cargo's package metadata;
 `cargo install claux --force` remains an alternative.
 
