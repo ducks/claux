@@ -116,7 +116,7 @@
      unused. Use `make release VERSION=YYYYMMDD.0.N` only when an explicit
      version is needed. Preserve any required build environment variables.
 - Publish with `make release`. A pushed `v*` tag triggers GitHub Actions to
-  publish Linux, macOS, and Windows binaries, per-asset SHA-256 checksums, and
+  publish Linux and Windows binaries, per-asset SHA-256 checksums, and
   the combined `SHA256SUMS` file. This is separate from crates.io publication.
 - Verify crates.io publication, remote `main` and tag, CI, and the release
   workflow/assets. Report the version, release link, and any pending or failed
