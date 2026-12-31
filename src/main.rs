@@ -133,6 +133,41 @@ async fn run() -> Result<std::process::ExitCode> {
                 serde_json::to_writer_pretty(std::io::stdout().lock(), &archive)?;
                 return Ok(ExitCode::SUCCESS);
             }
+            cli::CliCommand::Decide {
+                input,
+                model,
+                endpoint,
+                api_key_env,
+            } => {
+                anyhow::ensure!(
+                    args.base_url.is_none() && args.protocol.is_none(),
+                    "Use --endpoint and --api-key-env for a custom decision endpoint"
+                );
+                let result = api::decisions::run(
+                    input,
+                    model.as_deref(),
+                    endpoint.as_deref(),
+                    api_key_env.as_deref(),
+                )
+                .await;
+                match result {
+                    Ok(value) => {
+                        serde_json::to_writer(std::io::stdout().lock(), &value)?;
+                        println!();
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    Err(error) => {
+                        let kind = error
+                            .downcast_ref::<api::ApiFailure>()
+                            .map_or(api::ApiFailureKind::Other, |failure| failure.kind);
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"error":{"kind":kind,"message":error.to_string()}})
+                        );
+                        return Ok(ExitCode::from(kind.exit_code()));
+                    }
+                }
+            }
             cli::CliCommand::Auth { command } => {
                 match command {
                     cli::AuthCommand::Login {
