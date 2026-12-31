@@ -186,7 +186,10 @@ impl AskReason {
             }
             Self::Mode => "mode requires approval",
         };
-        format!("[{} · {why}] {message}", mode.as_str())
+        // The full command appears in the preview. Avoid repeating a
+        // truncated fragment here, which could also split a secret.
+        let label = if tool == "Bash" { tool } else { message };
+        safe_review_text(format!("[{} · {why}] {label}", mode.as_str()))
     }
 }
 
@@ -214,8 +217,78 @@ pub enum PermissionResponse {
     AlwaysAllowCommand(String),
     /// Always allow this conservative Bash command family for the session
     AlwaysAllowCommandType(String),
-    /// Deny and cancel remaining tools, with a message sent to the model
-    DenyAndCancel,
+    /// Reject only this action and continue the batch.
+    Skip,
+    /// Supersede the batch with a new user instruction.
+    Redirect(String),
+}
+
+/// Render only the requested action. Never open an unapproved target to
+/// build a preview. Edit diffs describe the supplied match and replacement.
+pub fn preview(name: &str, input: &serde_json::Value, diff: Option<&str>, cwd: &str) -> String {
+    let path = input["file_path"].as_str().unwrap_or("?");
+    let details = match name {
+        "Bash" => {
+            let mut lines = format!("Working directory: {cwd}\n");
+            if input["background"] == true {
+                lines.push_str(
+                    "Background job: continues across turns until stopped or the session closes.\n",
+                );
+            }
+            if let Some(timeout) = input["timeout"].as_u64() {
+                lines.push_str(&format!("Timeout: {timeout} ms\n"));
+            }
+            if let Some(description) = input["description"].as_str() {
+                lines.push_str(&format!("Description: {description}\n"));
+            }
+            format!(
+                "{lines}Command:\n{}",
+                input["command"].as_str().unwrap_or("")
+            )
+        }
+        "Write" => {
+            let content = input["content"].as_str().unwrap_or("");
+            format!(
+                "File: {path}\nCreate or overwrite the entire file ({} bytes):\n{content}",
+                content.len()
+            )
+        }
+        "Edit" if diff.is_some() => {
+            let scope = if input["replace_all"] == true {
+                "ALL matches"
+            } else {
+                "one match"
+            };
+            format!("Replace {scope} in {path}\n{}", diff.unwrap_or_default())
+        }
+        _ => serde_json::to_string_pretty(input).expect("JSON tool input"),
+    };
+    safe_review_text(details)
+}
+
+fn safe_review_text(mut details: String) -> String {
+    crate::secrets::current().scrub(&mut details);
+    // Show control characters literally instead of executing or hiding them.
+    let mut safe = String::new();
+    for ch in details.chars() {
+        match ch {
+            '\n' => safe.push(ch),
+            '\t' => safe.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                safe.extend(c.escape_default())
+            }
+            _ => safe.push(ch),
+        }
+    }
+    safe
+}
+
+pub fn working_directory() -> String {
+    std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "(unknown)".into())
 }
 
 impl PermissionResponse {
@@ -791,6 +864,8 @@ pub struct PermissionChecker {
     auto_previous_mode: Option<PermissionMode>,
     /// Configured allow/deny/ask rules, evaluated before the mode.
     rules: PermissionRules,
+    /// Only user-skipped or redirected actions, cleared at the next submission.
+    declined: std::collections::HashSet<[u8; 32]>,
     /// Tools the user has "always allowed" this session
     session_allows: std::collections::HashSet<String>,
     /// Specific bash commands the user has "always allowed" this session
@@ -805,6 +880,7 @@ impl PermissionChecker {
             mode,
             auto_previous_mode: None,
             rules: PermissionRules::default(),
+            declined: Default::default(),
             session_allows: std::collections::HashSet::new(),
             bash_command_allows: std::collections::HashSet::new(),
             bash_command_type_allows: std::collections::HashSet::new(),
@@ -864,7 +940,7 @@ impl PermissionChecker {
                 let path = input["file_path"].as_str().unwrap_or("?");
                 let old_string = input["old_string"].as_str().unwrap_or("");
                 let new_string = input["new_string"].as_str().unwrap_or("");
-                let diff = if !old_string.is_empty() && !new_string.is_empty() {
+                let diff = if input["old_string"].is_string() && input["new_string"].is_string() {
                     Some(generate_diff(old_string, new_string, path))
                 } else {
                     None
@@ -907,8 +983,35 @@ impl PermissionChecker {
             .insert(command_type.to_string());
     }
 
-    /// Clear permissions granted for the previous conversation.
+    /// Forget declined actions only at a new submission or session.
+    pub fn begin_turn(&mut self) {
+        self.declined.clear();
+    }
+
+    fn action_key(name: &str, input: &serde_json::Value) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        // A new tool id, description or timeout does not make a rejected
+        // shell command a different action.
+        let subject = if name == "Bash" {
+            &input["command"]
+        } else {
+            input
+        };
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &(name, subject)).expect("JSON tool input");
+        digest.finalize().into()
+    }
+
+    pub fn decline(&mut self, name: &str, input: &serde_json::Value) {
+        self.declined.insert(Self::action_key(name, input));
+    }
+
+    pub fn was_declined(&self, name: &str, input: &serde_json::Value) -> bool {
+        !self.declined.is_empty() && self.declined.contains(&Self::action_key(name, input))
+    }
+
     pub fn reset_session(&mut self) {
+        self.begin_turn();
         self.session_allows.clear();
         self.bash_command_allows.clear();
         self.bash_command_type_allows.clear();
@@ -1610,6 +1713,56 @@ mod tests {
         } else {
             panic!("expected Ask");
         }
+    }
+
+    #[test]
+    fn permission_preview_preserves_long_actions_and_deletion_scope() {
+        let body = format!("{}\nfinal marker\n", "example\n".repeat(90));
+        for (tool, input) in [
+            ("Write", json!({"file_path":"sample", "content":body})),
+            ("Bash", json!({"command":body})),
+            ("Agent", json!({"prompt":body})),
+            ("mcp__demo__inspect", json!({"value":body})),
+        ] {
+            assert!(preview(tool, &input, None, ".").contains("final marker"));
+        }
+        let input =
+            json!({"file_path":"sample","old_string":body,"new_string":"","replace_all":true});
+        let PermissionResult::Ask { diff, .. } =
+            PermissionChecker::new(PermissionMode::Default).check("Edit", &input, false)
+        else {
+            panic!()
+        };
+        let preview = preview("Edit", &input, diff.as_deref(), ".");
+        assert!(preview.contains("ALL matches"));
+        assert!(preview.contains("-final marker"));
+    }
+
+    #[test]
+    fn permission_review_escapes_terminal_controls_and_direction_overrides() {
+        let value = "echo \x1b[2J\u{202e}hidden";
+        let text = preview("Bash", &json!({"command": value}), None, ".");
+        assert!(text.contains(r"echo \u{1b}[2J\u{202e}hidden"));
+        assert!(!AskReason::Mode
+            .summary(
+                PermissionMode::Default,
+                "Bash",
+                &json!({"command": value}),
+                value
+            )
+            .contains("hidden"));
+    }
+
+    #[test]
+    fn permission_repeat_guard_is_scoped_to_the_action_and_turn() {
+        let mut policy = PermissionChecker::new(PermissionMode::Default);
+        let input = json!({"command":"echo one"});
+        policy.decline("Bash", &input);
+        assert!(policy.was_declined("Bash", &json!({"command":"echo one","timeout":42})));
+        assert!(!policy.was_declined("Bash", &json!({"command":"echo two"})));
+        assert!(!policy.was_declined("Agent", &input));
+        policy.begin_turn();
+        assert!(!policy.was_declined("Bash", &input));
     }
 
     #[test]

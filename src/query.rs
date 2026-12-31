@@ -28,6 +28,18 @@ pub type SteeringQueue = Arc<Mutex<VecDeque<String>>>;
 
 const MAX_PARALLEL_TOOLS: usize = 8;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Declined {
+    #[error("Permission denied by user.")]
+    Denied,
+    #[error("Skipped by user. Do not repeat this action this turn.")]
+    Skipped,
+    #[error("User redirected the task. Follow the next instruction instead.")]
+    Redirected,
+    #[error("Permission request cancelled by user.")]
+    Cancelled,
+}
+
 /// A retry invalidates only the current provider attempt. Text before a
 /// previous successful tool batch has already entered conversation history.
 #[derive(Default)]
@@ -347,14 +359,7 @@ pub enum StreamEvent {
     PermissionRequest {
         tool_name: String,
         summary: String,
-        input: serde_json::Value,
-        respond: oneshot::Sender<PermissionResponse>,
-    },
-    /// Permission prompt with diff preview
-    PermissionRequestWithDiff {
-        tool_name: String,
-        summary: String,
-        diff: String,
+        diff: Option<String>,
         input: serde_json::Value,
         respond: oneshot::Sender<PermissionResponse>,
     },
@@ -789,6 +794,7 @@ impl Engine {
     }
 
     fn start_recording(&mut self) {
+        self.permissions.begin_turn();
         self.tools.prepare_task_report(false);
         self.tool_trace.clear();
         self.model_trace.clear();
@@ -1607,6 +1613,28 @@ impl Engine {
 
     pub fn verify_command(&mut self, session: &str, arg: &str) -> Result<String> {
         crate::managed::verification::command(&mut self.verification, session, arg)
+    }
+
+    pub(crate) async fn redirect_verification(
+        &mut self,
+        tx: &mpsc::Sender<StreamEvent>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        let correction = self
+            .steering
+            .lock()
+            .expect("steering queue poisoned")
+            .pop_front();
+        if let Some(mut text) = correction {
+            crate::secrets::current().scrub(&mut text);
+            if let Some(goal) = &mut self.goal {
+                goal.steer(&text);
+            }
+            let _ = tx.send(StreamEvent::SteeringSent(text.clone())).await;
+            self.verified_round(&text, tx.clone(), cancel.clone(), None)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn verified_round(
@@ -2504,16 +2532,27 @@ impl Engine {
             }
 
             let is_read_only = self.tools.is_read_only(name);
-            let perm = match pending_permission.take() {
-                Some(permission) => permission,
-                None => self.decide_permission(name, input, is_read_only).await,
+            let perm = if interactive && self.permissions.was_declined(name, input) {
+                let _ = tx
+                    .send(StreamEvent::Notice(
+                        "Stopped a repeated action you already declined this turn.".into(),
+                    ))
+                    .await;
+                cancel.cancel();
+                PermissionResult::Deny("action already declined this turn".into())
+            } else {
+                match pending_permission.take() {
+                    Some(permission) => permission,
+                    None => self.decide_permission(name, input, is_read_only).await,
+                }
             };
 
             if is_read_only && matches!(perm, PermissionResult::Allow) {
                 let mut end = idx + 1;
                 while end < tool_uses.len() && end - idx < MAX_PARALLEL_TOOLS {
                     let (_, next_name, next_input) = &tool_uses[end];
-                    if !self.tools.is_read_only(next_name)
+                    if self.permissions.was_declined(next_name, next_input)
+                        || !self.tools.is_read_only(next_name)
                         || cancel.is_cancelled()
                         || self.steering_pending()
                     {
@@ -2777,6 +2816,10 @@ impl Engine {
         chat: Option<&mpsc::Sender<StreamEvent>>,
     ) -> Result<(crate::tools::ToolOutput, Option<i32>)> {
         let input = serde_json::json!({"command":command,"timeout":120000});
+        if self.permissions.was_declined("Bash", &input) {
+            cancel.cancel();
+            anyhow::bail!("Verification stopped. This command was already declined this turn.");
+        }
         match self.decide_permission("Bash", &input, false).await {
             PermissionResult::Allow => {}
             PermissionResult::Deny(reason) => anyhow::bail!("Denied: {reason}"),
@@ -2785,36 +2828,8 @@ impl Engine {
             } => {
                 let message = reason.summary(self.permissions.mode(), "Bash", &input, &message);
                 let tx = chat.context("Bash requires interactive approval")?;
-                self.fire_hook(&HookTrigger::OnPermissionRequest).await;
-                let (respond, rx) = oneshot::channel();
-                tx.send(StreamEvent::PermissionRequest {
-                    tool_name: "Bash".into(),
-                    summary: message,
-                    input: input.clone(),
-                    respond,
-                })
-                .await
-                .map_err(|_| anyhow::anyhow!("Chat closed"))?;
-                let response = tokio::select! {
-                    _=cancel.cancelled()=>anyhow::bail!("Cancelled"),
-                    result=rx=>result?,
-                };
-                let response = if matches!(response, PermissionResponse::AlwaysAllow) {
-                    PermissionResponse::always_allow_for("Bash", &input)
-                } else {
-                    response
-                };
-                match response {
-                    PermissionResponse::Allow => {}
-                    PermissionResponse::AlwaysAllow => self.permissions.always_allow("Bash"),
-                    PermissionResponse::AlwaysAllowCommand(cmd) => {
-                        self.permissions.always_allow_command(&cmd)
-                    }
-                    PermissionResponse::AlwaysAllowCommandType(kind) => {
-                        self.permissions.always_allow_command_type(&kind)
-                    }
-                    _ => anyhow::bail!("Verification denied"),
-                }
+                self.review_action("Bash", &input, message, None, tx, cancel)
+                    .await?;
             }
         }
         self.fire_hook(&HookTrigger::OnToolStart).await;
@@ -2920,84 +2935,96 @@ impl Engine {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> crate::tools::ToolOutput {
         let (index, tx) = progress;
-        self.fire_hook(&HookTrigger::OnPermissionRequest).await;
-        let (resp_tx, resp_rx) = oneshot::channel();
-
-        let event = if let Some(d) = diff {
-            StreamEvent::PermissionRequestWithDiff {
-                tool_name: name.to_string(),
-                summary: message,
-                diff: d,
-                input: input.clone(),
-                respond: resp_tx,
-            }
-        } else {
-            StreamEvent::PermissionRequest {
-                tool_name: name.to_string(),
-                summary: message,
-                input: input.clone(),
-                respond: resp_tx,
-            }
-        };
-
-        let _ = tx.send(event).await;
-
-        let response = tokio::select! {
-            biased;
-            response = resp_rx => response,
-            _ = cancel.cancelled() => {
-                return crate::tools::ToolOutput { images: Vec::new(),
-                    sub_agent: None,
-                    content: "Permission request cancelled by user.".to_string(),
-                    is_error: true,
-                };
-            }
-        };
-
-        match response {
-            Ok(PermissionResponse::AlwaysAllow) if name == "SecretFetch" => {
+        match self
+            .review_action(name, input, message, diff, tx, cancel)
+            .await
+        {
+            Ok(()) => {
                 self.execute_authorized_tool(index, name, input, tx, cancel)
                     .await
             }
-            Ok(PermissionResponse::Allow) => {
-                self.execute_authorized_tool(index, name, input, tx, cancel)
-                    .await
-            }
-            Ok(PermissionResponse::AlwaysAllow) => {
-                match PermissionResponse::always_allow_for(name, input) {
-                    PermissionResponse::AlwaysAllow => self.permissions.always_allow(name),
-                    PermissionResponse::AlwaysAllowCommand(command) => {
-                        self.permissions.always_allow_command(&command);
-                    }
-                    PermissionResponse::AlwaysAllowCommandType(command_type) => {
-                        self.permissions.always_allow_command_type(&command_type);
-                    }
-                    _ => {}
-                }
-                self.execute_authorized_tool(index, name, input, tx, cancel)
-                    .await
-            }
-            Ok(PermissionResponse::AlwaysAllowCommand(ref cmd)) => {
-                self.permissions.always_allow_command(cmd);
-                self.execute_authorized_tool(index, name, input, tx, cancel)
-                    .await
-            }
-            Ok(PermissionResponse::AlwaysAllowCommandType(ref command_type)) => {
-                self.permissions.always_allow_command_type(command_type);
-                self.execute_authorized_tool(index, name, input, tx, cancel)
-                    .await
-            }
-            // DenyAndCancel queues the typed message as steering; the
-            // steering_pending check skips the rest of the batch.
-            Ok(PermissionResponse::Deny) | Ok(PermissionResponse::DenyAndCancel) | Err(_) => {
-                crate::tools::ToolOutput {
-                    images: Vec::new(),
-                    sub_agent: None,
-                    content: "Permission denied by user.".to_string(),
-                    is_error: true,
-                }
-            }
+            Err(reason) => crate::tools::ToolOutput {
+                images: Vec::new(),
+                sub_agent: None,
+                content: reason.to_string(),
+                is_error: true,
+            },
         }
+    }
+
+    /// Both interactive surfaces and verification use the same decision
+    /// boundary. Cancellation still lets the batch pair every tool result.
+    async fn review_action(
+        &mut self,
+        name: &str,
+        input: &serde_json::Value,
+        summary: String,
+        diff: Option<String>,
+        tx: &mpsc::Sender<StreamEvent>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), Declined> {
+        if cancel.is_cancelled() {
+            return Err(Declined::Cancelled);
+        }
+        self.fire_hook(&HookTrigger::OnPermissionRequest).await;
+        let (respond, rx) = oneshot::channel();
+        let event = StreamEvent::PermissionRequest {
+            tool_name: name.to_owned(),
+            summary,
+            diff,
+            input: input.clone(),
+            respond,
+        };
+        let answer = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Declined::Cancelled),
+            answer = async {
+                tx.send(event).await.ok()?;
+                rx.await.ok()
+            } => answer,
+        };
+        let answer = match answer {
+            None | Some(PermissionResponse::Deny) => {
+                cancel.cancel();
+                return Err(Declined::Denied);
+            }
+            Some(PermissionResponse::Skip) => {
+                self.permissions.decline(name, input);
+                return Err(Declined::Skipped);
+            }
+            Some(PermissionResponse::Redirect(text)) => {
+                self.permissions.decline(name, input);
+                self.steering
+                    .lock()
+                    .expect("steering queue poisoned")
+                    .push_back(text);
+                return Err(Declined::Redirected);
+            }
+            Some(PermissionResponse::Allow) => return Ok(()),
+            Some(
+                PermissionResponse::AlwaysAllow
+                | PermissionResponse::AlwaysAllowCommand(_)
+                | PermissionResponse::AlwaysAllowCommandType(_),
+            ) => {
+                if name == "SecretFetch" {
+                    return Ok(());
+                }
+                // Derive scope from the actual input, never a display string.
+                PermissionResponse::always_allow_for(name, input)
+            }
+        };
+        match answer {
+            PermissionResponse::AlwaysAllow => self.permissions.always_allow(name),
+            PermissionResponse::AlwaysAllowCommand(command) => {
+                self.permissions.always_allow_command(&command)
+            }
+            PermissionResponse::AlwaysAllowCommandType(kind) => {
+                self.permissions.always_allow_command_type(&kind)
+            }
+            PermissionResponse::Allow => {}
+            _ => unreachable!("always_allow_for only produces grants"),
+        }
+        Ok(())
     }
 }
 
@@ -6372,6 +6399,48 @@ mod tests {
                 );
             }
             _ => panic!("Expected ToolResult block"),
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_permission_respects_stop_skip_and_redirect() {
+        for decision in [
+            PermissionResponse::Deny,
+            PermissionResponse::Skip,
+            PermissionResponse::Redirect("inspect first".into()),
+        ] {
+            let mut engine = Engine::for_tests(
+                Box::new(MockProvider),
+                SteeringQueue::default(),
+                PermissionMode::Default,
+            );
+            let (tx, mut rx) = mpsc::channel(4);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let stop = matches!(decision, PermissionResponse::Deny);
+            let redirect = matches!(decision, PermissionResponse::Redirect(_));
+            let (result, ()) = tokio::join!(
+                engine.acceptance_check("cargo test", &cancel, Some(&tx)),
+                async {
+                    let Some(StreamEvent::PermissionRequest { respond, .. }) = rx.recv().await
+                    else {
+                        panic!("expected verification approval")
+                    };
+                    respond.send(decision).unwrap();
+                }
+            );
+            let Err(error) = result else {
+                panic!("declined command ran")
+            };
+            assert!(error.is::<Declined>());
+            assert_eq!(cancel.is_cancelled(), stop);
+            assert_eq!(engine.steering_pending(), redirect);
+            if !stop {
+                assert!(engine
+                    .acceptance_check("cargo test", &cancel, None)
+                    .await
+                    .is_err());
+                assert!(cancel.is_cancelled());
+            }
         }
     }
 

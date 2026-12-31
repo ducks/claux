@@ -6,7 +6,7 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 
 - **Streaming chat** with tool execution (Read, Write, Edit, Glob, Grep, Bash, WebFetch, Agent)
 - **Image input** — attach PNG, JPEG, GIF, or WebP files in the TUI/REPL or one-shot mode
-- **Interactive permissions** — prompts before writes, `y/n/a`; `a` remembers a narrow command family such as `cargo test` when one can be identified safely, otherwise it remembers only the exact Bash command. Type a message at the prompt instead to deny the tool and steer the model with it
+- **Interactive permissions** — [review the full action](#reviewing-an-action), approve once, remember a grant, stop, skip, or redirect the model.
 - **Mid-turn steering** — type while claux is running tools and press Enter; the running tool is cancelled, remaining queued tools are skipped, and your message reaches the model immediately
 - **Interrupt anywhere** — Ctrl+C during a turn cancels it cleanly (in-flight tool calls are paired with interrupted results, so the conversation stays valid); press Ctrl+C twice within 2s to quit the app (Ctrl+D still exits immediately)
 - **Session persistence** — SQLite-backed with search; full transcripts including tool calls and results, so `/resume` and `--resume` restore exactly what the model saw. Histories from older versions are repaired on load
@@ -35,6 +35,22 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 - **Markdown rendering** — code blocks, bold, headers in the TUI
 
 Background jobs retain the same Bash permissions, sandbox, and timeout (two minutes by default, at most ten minutes). Up to four jobs run concurrently; the latest 32 results are retained in memory, with up to 50 KB captured per output stream. Jobs share your working directory, so avoid conflicting writes. They survive turn cancellation but stop on session close, model switch, or normal application exit. They are not persistent services and cannot be resumed after restart. One-shot runs and sub-agents remain foreground-only. `/undo-turn` waits until jobs have stopped.
+
+## Reviewing an action
+
+Review the full command, proposed file contents, or diff of the supplied edit before approving. Use ↑/↓, PgUp/PgDn, Home and End in the TUI. In the REPL, enter `+` or `-` to page forward or back. Enter alone keeps the prompt open.
+
+| Choice | TUI | REPL |
+| --- | --- | --- |
+| Allow once | `y` | `y` |
+| Remember the displayed scope for this session | `a` | `a` |
+| Deny and stop the turn | `n` or Esc | `n` |
+| Skip this action and continue | `s` | `s` |
+| Skip the remaining batch and give new instructions | `r`, type a message, then Enter | `r <message>` |
+
+In the TUI, Esc exits the redirect editor. Bash grants cover a narrow command family such as `cargo test` when Claux can identify one safely, otherwise only the exact command. SecretFetch approvals always apply once.
+
+Stopping leaves completed actions in place. If the model repeats a skipped or redirected action during the same submission, Claux stops the turn. Bash matches the command text even if the description or timeout changes. Other tools match the tool name and input. A fresh submission resets this check.
 
 ## Migrate from another harness
 

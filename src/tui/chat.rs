@@ -59,6 +59,47 @@ pub struct Activity {
 type TaskSnapshotReceiver =
     std::sync::mpsc::Receiver<anyhow::Result<(Vec<serde_json::Value>, usize)>>;
 
+/// Keep the action separate from the fixed controls. Cache visual rows so
+/// scrolling a large replacement doesn't rewrap it on every key press.
+pub struct PermissionView {
+    text: String,
+    width: usize,
+    pub rows: Vec<String>,
+    pub first: usize,
+    pub page: usize,
+    pub always: String,
+    pub redirect: Option<String>,
+}
+
+impl PermissionView {
+    fn new(
+        tool: &str,
+        summary: &str,
+        input: &serde_json::Value,
+        diff: Option<&str>,
+        cwd: &str,
+    ) -> Self {
+        let summary = crate::utils::sanitize_terminal_text(summary);
+        let details = crate::permissions::preview(tool, input, diff, cwd);
+        Self {
+            text: format!("{summary}\n\n{details}"),
+            width: 0,
+            rows: Vec::new(),
+            first: 0,
+            page: 1,
+            always: PermissionResponse::always_allow_label(tool, input),
+            redirect: None,
+        }
+    }
+
+    pub fn wrap(&mut self, width: usize) {
+        if self.width != width {
+            self.rows = super::input::visual_layout(&self.text, 0, width).lines;
+            self.width = width;
+        }
+    }
+}
+
 /// Chat screen state.
 pub struct ChatApp {
     pub task_items: Vec<super::tasks::QueueItem>,
@@ -89,9 +130,7 @@ pub struct ChatApp {
     pub stream_buffer: String,
     pub status: String,
     pub update_notice: Option<String>,
-    pub permission_prompt: Option<String>,
-    pub permission_details: Option<Vec<String>>,
-    pub permission_always_label: Option<String>,
+    pub permission: Option<PermissionView>,
     pub should_exit: bool,
     pub should_go_home: bool,
     pub model: String,
@@ -147,9 +186,7 @@ impl ChatApp {
             stream_buffer: String::new(),
             status: String::new(),
             update_notice: None,
-            permission_prompt: None,
-            permission_details: None,
-            permission_always_label: None,
+            permission: None,
             should_exit: false,
             should_go_home: false,
             model: model.to_string(),
@@ -1346,30 +1383,14 @@ async fn drive_streaming<B: ratatui::backend::Backend>(
                             app.refresh_tool_activity(&batch_tools);
                             terminal.draw(|f| ui::draw_chat(f, app))?;
                         }
-                        StreamEvent::PermissionRequest { tool_name, summary, input, respond }
-                        | StreamEvent::PermissionRequestWithDiff { tool_name, summary, input, respond, .. } => {
+                        StreamEvent::PermissionRequest { tool_name, summary, input, diff, respond } => {
                             let response = tokio::select! {
                                 _ = cancel.cancelled() => PermissionResponse::Deny,
-                                response = prompt_permission_tui(
-                                app,
-                                terminal,
-                                keys,
-
-                                &tool_name,
-                                &summary,
-                                &input,
-                                &steering,
-                            ) => response?,
+                                response = prompt_permission_tui(app, terminal, keys, &tool_name, &summary, &input, diff.as_deref()) => response?,
                             };
-                            // Denying outright ends the turn (the engine
-                            // pairs the rest of the batch as interrupted);
-                            // DenyAndCancel instead queued steering, which
-                            // the engine delivers immediately.
-                            let end_turn = matches!(response, PermissionResponse::Deny);
+                            app.permission = None;
+                            app.mode = Mode::Streaming;
                             let _ = respond.send(response);
-                            if end_turn {
-                                cancel.cancel();
-                            }
                         }
                         StreamEvent::Interrupted => {
                             flush_stream_buffer(app);
@@ -1421,89 +1442,91 @@ fn flush_stream_buffer(app: &mut ChatApp) {
     }
 }
 
-/// Full-screen permission prompt. Returns the user's decision; typing a
-/// message and pressing Enter queues it as steering and denies the tool
-/// (the engine then skips the rest of the batch and delivers the message).
+/// Only a physical approval key can grant a request. Pasted text always
+/// enters the redirect editor, even when it contains a shortcut.
 async fn prompt_permission_tui<B: ratatui::backend::Backend>(
     app: &mut ChatApp,
     terminal: &mut Terminal<B>,
     keys: &mut dyn KeySource,
-
     tool_name: &str,
     summary: &str,
     input: &serde_json::Value,
-    steering: &SteeringQueue,
+    diff: Option<&str>,
 ) -> Result<PermissionResponse> {
-    app.permission_prompt = Some(crate::utils::sanitize_terminal_text(summary));
     app.show_jobs = false;
-    app.permission_details = Some(
-        format_permission_details(tool_name, input)
-            .into_iter()
-            .map(|line| crate::utils::sanitize_terminal_text(&line))
-            .collect(),
-    );
-    app.permission_always_label = Some(PermissionResponse::always_allow_label(tool_name, input));
+    app.permission = Some(PermissionView::new(
+        tool_name,
+        summary,
+        input,
+        diff,
+        &crate::permissions::working_directory(),
+    ));
     app.mode = Mode::Permission;
     terminal.draw(|f| ui::draw_chat(f, app))?;
-
-    let mut perm_input = String::new();
-
     let response = loop {
+        let view = app.permission.as_mut().expect("active prompt");
         match keys.poll_event()? {
             None => {
-                // Nothing typed: yield to the runtime before polling again
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
             }
-            Some(Event::Paste(text)) => {
-                perm_input.push_str(&normalize_paste(&text));
-                app.status = format!("{} | deny and message: {perm_input}", app.model);
-                terminal.draw(|f| ui::draw_chat(f, app))?;
-            }
-            Some(Event::Key(key)) if key.kind != event::KeyEventKind::Release => {
+            Some(Event::Paste(text)) => view
+                .redirect
+                .get_or_insert_default()
+                .push_str(&normalize_paste(&text)),
+            Some(Event::Key(key)) if key.kind == event::KeyEventKind::Press => {
+                if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    break PermissionResponse::Deny;
+                }
                 match key.code {
-                    KeyCode::Char('y') | KeyCode::Enter if perm_input.is_empty() => {
-                        break PermissionResponse::Allow;
+                    KeyCode::Up => view.first = view.first.saturating_sub(1),
+                    KeyCode::Down => view.first = view.first.saturating_add(1),
+                    KeyCode::PageUp => view.first = view.first.saturating_sub(view.page),
+                    KeyCode::PageDown => view.first = view.first.saturating_add(view.page),
+                    KeyCode::Home => view.first = 0,
+                    KeyCode::End => view.first = usize::MAX,
+                    KeyCode::Esc if view.redirect.is_some() => view.redirect = None,
+                    KeyCode::Esc => break PermissionResponse::Deny,
+                    KeyCode::Enter => {
+                        if let Some(text) = &view.redirect {
+                            if !text.trim().is_empty() {
+                                break PermissionResponse::Redirect(text.clone());
+                            }
+                        }
                     }
-                    KeyCode::Char('a') if perm_input.is_empty() => {
-                        break PermissionResponse::always_allow_for(tool_name, input);
+                    KeyCode::Backspace => {
+                        if let Some(text) = &mut view.redirect {
+                            text.pop();
+                        }
                     }
-                    KeyCode::Char('n') if perm_input.is_empty() => {
-                        break PermissionResponse::Deny;
-                    }
-                    KeyCode::Esc if perm_input.is_empty() => {
-                        break PermissionResponse::Deny;
-                    }
-                    KeyCode::Enter if !perm_input.is_empty() => {
-                        // User typed a message: deny this tool and inject
-                        // the message as steering. The engine delivers it
-                        // right after the skipped batch.
-                        steering
-                            .lock()
-                            .expect("steering queue poisoned")
-                            .push_back(perm_input.clone());
-                        break PermissionResponse::DenyAndCancel;
-                    }
-                    KeyCode::Backspace if !perm_input.is_empty() => {
-                        perm_input.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        perm_input.push(c);
+                    KeyCode::Char(c)
+                        if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                    {
+                        if let Some(text) = &mut view.redirect {
+                            text.push(c);
+                        } else {
+                            match c {
+                                'y' => break PermissionResponse::Allow,
+                                'a' => {
+                                    break PermissionResponse::always_allow_for(tool_name, input)
+                                }
+                                'n' => break PermissionResponse::Deny,
+                                's' => break PermissionResponse::Skip,
+                                'r' => view.redirect = Some(String::new()),
+                                _ => view.redirect = Some(c.to_string()),
+                            }
+                        }
                     }
                     _ => {}
                 }
-                // Redraw so the typed text stays visible
-                app.status = format!("{} | deny and message: {perm_input}", app.model);
-                terminal.draw(|f| ui::draw_chat(f, app))?;
             }
-            Some(_) => {}
+            Some(Event::Resize(..)) => {}
+            _ => continue,
         }
+        terminal.draw(|f| ui::draw_chat(f, app))?;
     };
-
-    app.permission_prompt = None;
-    app.permission_details = None;
-    app.permission_always_label = None;
+    app.permission = None;
     app.mode = Mode::Streaming;
-    app.status = app.model.clone();
     Ok(response)
 }
 
@@ -1585,94 +1608,6 @@ fn poll_stream_key(
 
 fn normalize_paste(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-fn format_permission_details(tool_name: &str, input: &serde_json::Value) -> Vec<String> {
-    let mut lines = Vec::new();
-
-    match tool_name {
-        "Bash" => {
-            if input["background"].as_bool() == Some(true) {
-                lines.push(
-                    "Background job: continues across turns; stops when this session closes."
-                        .into(),
-                );
-            }
-            if let Some(cmd) = input["command"].as_str() {
-                lines.push("Command:".to_string());
-                for line in cmd.lines() {
-                    lines.push(format!("  {line}"));
-                }
-            }
-        }
-        "Write" => {
-            if let Some(path) = input["file_path"].as_str() {
-                lines.push(format!("File: {path}"));
-            }
-            if let Some(content) = input["content"].as_str() {
-                let preview: Vec<&str> = content.lines().take(10).collect();
-                lines.push("Content:".to_string());
-                for line in &preview {
-                    lines.push(format!("  {line}"));
-                }
-                let total = content.lines().count();
-                if total > 10 {
-                    lines.push(format!("  ... ({} more lines)", total - 10));
-                }
-            }
-        }
-        "Edit" => {
-            if let Some(path) = input["file_path"].as_str() {
-                lines.push(format!("File: {path}"));
-            }
-            if let Some(old) = input["old_string"].as_str() {
-                lines.push("Replace:".to_string());
-                for line in old.lines().take(5) {
-                    lines.push(format!("  - {line}"));
-                }
-            }
-            if let Some(new) = input["new_string"].as_str() {
-                lines.push("With:".to_string());
-                for line in new.lines().take(5) {
-                    lines.push(format!("  + {line}"));
-                }
-            }
-        }
-        "Agent" => {
-            if let Some(prompt) = input["prompt"].as_str() {
-                lines.push("Task:".to_string());
-                for line in prompt.lines().take(5) {
-                    lines.push(format!("  {line}"));
-                }
-            }
-        }
-        "Read" => {
-            if let Some(path) = input["file_path"].as_str() {
-                lines.push(format!("File: {path}"));
-            }
-        }
-        "Grep" => {
-            if let Some(pattern) = input["pattern"].as_str() {
-                lines.push(format!("Pattern: {pattern}"));
-            }
-            if let Some(path) = input["path"].as_str() {
-                lines.push(format!("In: {path}"));
-            }
-        }
-        "WebFetch" => {
-            if let Some(url) = input["url"].as_str() {
-                lines.push(format!("URL: {url}"));
-            }
-        }
-        _ => {
-            let json_str = serde_json::to_string_pretty(input).unwrap_or_default();
-            for line in json_str.lines().take(8) {
-                lines.push(format!("  {line}"));
-            }
-        }
-    }
-
-    lines
 }
 
 #[cfg(test)]
@@ -2252,7 +2187,6 @@ mod turn_tests {
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
             let mut keys =
                 ScriptedEvents(vec![Event::Paste(pasted.into()), Event::Key(enter())].into());
-            let steering = SteeringQueue::default();
             let response = prompt_permission_tui(
                 &mut app,
                 &mut terminal,
@@ -2260,14 +2194,13 @@ mod turn_tests {
                 "Bash",
                 "echo test",
                 &serde_json::json!({"command": "echo test"}),
-                &steering,
+                None,
             )
             .await
             .unwrap();
-            assert_eq!(response, PermissionResponse::DenyAndCancel);
             assert_eq!(
-                steering.lock().unwrap().pop_front().unwrap(),
-                normalize_paste(pasted)
+                response,
+                PermissionResponse::Redirect(normalize_paste(pasted))
             );
             assert!(keys.0.is_empty(), "only the physical Enter submits");
         }
@@ -2482,6 +2415,113 @@ mod turn_tests {
     }
 
     #[tokio::test]
+    async fn permission_scroll_and_enter_cannot_approve() {
+        let mut app = ChatApp::new("test", Theme::dark());
+        let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        let mut keys = ScriptedKeys(
+            vec![
+                enter(),
+                KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+                ch('s'),
+            ]
+            .into(),
+        );
+        let input = serde_json::json!({"command": format!("echo {}\nlast-line", "界".repeat(600))});
+        let response = prompt_permission_tui(
+            &mut app,
+            &mut terminal,
+            &mut keys,
+            "Bash",
+            "test",
+            &input,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response, PermissionResponse::Skip);
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("last-line"));
+        assert!(screen.contains("n stop"));
+        assert!(screen.contains("exact command"));
+    }
+
+    #[tokio::test]
+    async fn permission_redirect_shortcut_accepts_text_beginning_with_approval_key() {
+        let mut app = ChatApp::new("test", Theme::dark());
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let mut keys = ScriptedKeys(vec![ch('r'), ch('y'), ch('a'), enter()].into());
+        let response = prompt_permission_tui(
+            &mut app,
+            &mut terminal,
+            &mut keys,
+            "Write",
+            "test",
+            &serde_json::json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response, PermissionResponse::Redirect("ya".into()));
+    }
+
+    #[tokio::test]
+    async fn permission_stop_pairs_remaining_tools_and_skip_continues() {
+        for key in [ch('n'), ctrl_c(), ch('s')] {
+            let mut engine = scripted_engine(
+                vec![
+                    tool_use("one", "Bash", serde_json::json!({"command":"echo first"})),
+                    tool_use("two", "Glob", serde_json::json!({"pattern":"*.missing"})),
+                ],
+                None,
+                PermissionMode::Default,
+            );
+            let (_, _) = run_turn(&mut engine, vec![key]).await;
+            let skipped = key.code == KeyCode::Char('s');
+            assert_eq!(
+                engine.execution_timing().model_rounds.len(),
+                if skipped { 2 } else { 1 }
+            );
+            let crate::api::MessageContent::Blocks(results) = &engine.messages()[2].content else {
+                panic!()
+            };
+            assert_eq!(results.len(), 2);
+            assert!(
+                matches!(&results[0],crate::api::ContentBlock::ToolResult {tool_use_id,is_error:Some(true),..} if tool_use_id == "one")
+            );
+            assert!(
+                matches!(&results[1],crate::api::ContentBlock::ToolResult {tool_use_id,is_error,..} if tool_use_id == "two" && is_error.unwrap_or_default() != skipped)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_repeated_skip_stops_before_another_prompt() {
+        let mut engine = scripted_engine(
+            vec![
+                tool_use("one", "Bash", serde_json::json!({"command":"echo first"})),
+                tool_use(
+                    "two",
+                    "Bash",
+                    serde_json::json!({"command":"echo first","description":"again"}),
+                ),
+            ],
+            None,
+            PermissionMode::Default,
+        );
+        let (app, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_turn(&mut engine, vec![ch('s')]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(engine.execution_timing().model_rounds.len(), 1);
+        assert!(app.messages.iter().any(
+            |m| matches!(m, ChatMessage::Text{content,..} if content.contains("repeated action"))
+        ));
+        assert!(engine.tool_trace().iter().all(|call| call.is_error));
+    }
+
+    #[tokio::test]
     async fn permission_y_allows_the_tool() {
         let mut engine = scripted_engine(
             vec![tool_use(
@@ -2590,7 +2630,6 @@ mod turn_tests {
         let mut app = ChatApp::new("test-model", Theme::dark());
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut keys = ScriptedKeys(vec![ch('a')].into());
-        let steering = SteeringQueue::default();
         let command = format!("echo {}", "x".repeat(200));
         let input = serde_json::json!({"command": command});
 
@@ -2601,7 +2640,7 @@ mod turn_tests {
             "Bash",
             "bash: truncated display",
             &input,
-            &steering,
+            None,
         )
         .await
         .unwrap();
@@ -2882,15 +2921,13 @@ mod tuishot_shots {
                 ChatShot::Permission => {
                     let mut app = sample_conversation();
                     app.mode = Mode::Permission;
-                    app.permission_prompt = Some("Allow Bash command?".to_string());
-                    app.permission_details = Some(vec![
-                        "Command:".to_string(),
-                        "  cargo test --lib".to_string(),
-                        "".to_string(),
-                        "Working directory: /home/user/dev/claux".to_string(),
-                    ]);
-                    app.permission_always_label =
-                        Some("(a)lways allow cargo test commands".to_string());
+                    app.permission = Some(PermissionView::new(
+                        "Bash",
+                        "[default · no matching family grant] Bash",
+                        &serde_json::json!({"command": "cargo test --lib"}),
+                        None,
+                        "/home/user/dev/claux",
+                    ));
                     app
                 }
                 ChatShot::ToolRunning | ChatShot::ToolQueued | ChatShot::ToolOutput => {

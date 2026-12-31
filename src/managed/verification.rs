@@ -103,6 +103,14 @@ pub async fn run(
                 };
                 (state, code, out.content)
             }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::query::Declined>(),
+                    Some(crate::query::Declined::Skipped)
+                ) =>
+            {
+                ("skipped", None, error.to_string())
+            }
             Err(error) => ("blocked", None, error.to_string()),
         };
         let artifact = format!("check-{input_id}-{attempt}-{index}.json");
@@ -128,6 +136,10 @@ pub async fn run(
                 status = "unavailable";
                 break;
             }
+        }
+        if state == "skipped" {
+            status = "skipped";
+            continue;
         }
         if state != "passed" {
             status = state;
@@ -394,6 +406,11 @@ impl ChatPlan {
                     .extend(result.as_object().unwrap().clone());
                 break;
             }
+        }
+        // A redirect during a check supersedes this verification plan.
+        // Deliver it now, without implicitly arming the old checks again.
+        if engine.steering_pending() && !cancel.is_cancelled() {
+            engine.redirect_verification(tx, cancel).await?;
         }
         record["attempts"] = json!(attempts);
         engine.record_goal_verification(record["status"].as_str().unwrap_or("unavailable"));

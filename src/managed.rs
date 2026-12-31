@@ -1112,8 +1112,7 @@ async fn collect_events(
             StreamEvent::ToolFinished {
                 index, is_error, ..
             } => ("tool_finished", json!({"index":index,"is_error":is_error})),
-            StreamEvent::PermissionRequest { respond, .. }
-            | StreamEvent::PermissionRequestWithDiff { respond, .. } => {
+            StreamEvent::PermissionRequest { respond, .. } => {
                 let _ = respond.send(crate::permissions::PermissionResponse::Deny);
                 (
                     "permission_denied",
@@ -1313,6 +1312,7 @@ mod tests {
         tx.send(StreamEvent::PermissionRequest {
             tool_name: "Bash".into(),
             summary: "test".into(),
+            diff: None,
             input: json!({}),
             respond,
         })
