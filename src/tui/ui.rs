@@ -51,16 +51,10 @@ pub fn draw_chat(f: &mut Frame, app: &mut ChatApp) {
 }
 
 pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Instant) {
-    let input_height = if app.permission_details.is_some() {
-        let detail_lines = app
-            .permission_details
-            .as_ref()
-            .map(|d| d.len())
-            .unwrap_or(0);
-        // Content: summary + blank + details + blank + y/n/a options,
-        // plus 2 border rows. Undersizing this clips the options line,
-        // leaving the user with a question and no visible answers.
-        (detail_lines as u16 + 6).min(f.area().height / 2)
+    let input_height = if let Some(view) = &mut app.permission {
+        view.wrap(f.area().width.saturating_sub(2).max(1) as usize);
+        let desired = (view.rows.len() + 4).min(u16::MAX as usize) as u16;
+        desired.min((f.area().height / 3 * 2).max(5))
     } else {
         let text = editor_text(app);
         let inner_width = f.area().width.saturating_sub(2).max(1) as usize;
@@ -541,50 +535,75 @@ fn draw_input_and_status(
     now: std::time::Instant,
 ) {
     // Input area
-    if let (Some(ref prompt), Some(ref details)) = (&app.permission_prompt, &app.permission_details)
-    {
-        let mut perm_lines: Vec<Line> = Vec::new();
-        perm_lines.push(Line::from(vec![
-            Span::styled("⚡ ", Style::default().fg(app.theme.warning)),
-            Span::styled(
-                prompt.as_str(),
-                Style::default()
-                    .fg(app.theme.warning)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        perm_lines.push(Line::from(""));
-        for detail in details {
-            let style = if detail.starts_with("  +") {
-                Style::default().fg(app.theme.success)
-            } else if detail.starts_with("  -") {
-                Style::default().fg(app.theme.error)
-            } else if detail.ends_with(':') {
-                Style::default()
-                    .fg(app.theme.fg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(app.theme.dim)
-            };
-            perm_lines.push(Line::from(Span::styled(detail.clone(), style)));
-        }
-        perm_lines.push(Line::from(""));
-        let always_label = app
-            .permission_always_label
-            .as_deref()
-            .unwrap_or("(a)lways allow this tool");
-        perm_lines.push(Line::from(vec![
-            Span::styled("  (y)es  ", Style::default().fg(app.theme.success)),
-            Span::styled("(n)o  ", Style::default().fg(app.theme.error)),
-            Span::styled(always_label, Style::default().fg(app.theme.warning)),
-        ]));
-
-        let perm_widget = Paragraph::new(perm_lines).block(
-            panel()
-                .border_style(Style::default().fg(app.theme.warning))
-                .title(" Permission Required "),
+    if let Some(view) = &mut app.permission {
+        let area = chunks[2];
+        view.page = area.height.saturating_sub(4).max(1) as usize;
+        view.first = view.first.min(view.rows.len().saturating_sub(view.page));
+        let end = (view.first + view.page).min(view.rows.len());
+        let title = if view.rows.len() > view.page {
+            format!(
+                " Review {}–{} / {} · ↑↓ PgUp PgDn Home End ",
+                view.first + 1,
+                end,
+                view.rows.len()
+            )
+        } else {
+            " Permission required ".into()
+        };
+        let block = panel()
+            .border_style(Style::default().fg(app.theme.warning))
+            .title(title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let rows = view.rows[view.first..end]
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let color = if i + view.first == 0 {
+                    app.theme.warning
+                } else if row.starts_with('+') {
+                    app.theme.success
+                } else if row.starts_with('-') {
+                    app.theme.error
+                } else {
+                    app.theme.fg
+                };
+                Line::styled(row.as_str(), Style::default().fg(color))
+            })
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(rows), inner);
+        let controls = if let Some(text) = &view.redirect {
+            let safe = crate::utils::sanitize_terminal_text(text).replace('\n', " ↵ ");
+            let wrapped =
+                super::input::visual_layout(&format!("Redirect > {safe}"), 0, inner.width as usize);
+            wrapped.lines[wrapped.lines.len().saturating_sub(2)..].to_vec()
+        } else {
+            vec![
+                if inner.width < 43 {
+                    "y yes n stop s skip r redirect"
+                } else {
+                    "y allow once   n stop   s skip   r redirect"
+                }
+                .to_string(),
+                view.always.clone(),
+            ]
+        };
+        let h = (controls.len() as u16).min(inner.height);
+        let footer = ratatui::layout::Rect::new(inner.x, inner.bottom() - h, inner.width, h);
+        f.render_widget(
+            Paragraph::new(controls.join("\n")).style(Style::default().fg(app.theme.warning)),
+            footer,
         );
-        f.render_widget(perm_widget, chunks[2]);
+        let hint = if view.redirect.is_some() {
+            " Enter sends redirect · Esc returns · Ctrl+C stops"
+        } else {
+            " Esc stops the turn · Enter alone never approves"
+        };
+        f.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(app.theme.dim)),
+            chunks[3],
+        );
+        return;
     } else {
         let input_text = editor_text(app);
         let inner_width = chunks[2].width.saturating_sub(2).max(1) as usize;

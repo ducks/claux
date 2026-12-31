@@ -407,60 +407,15 @@ pub async fn run(
                                 let _ = stdout().flush();
                                 in_tool = false;
                             }
-                            StreamEvent::PermissionRequest {
-                                tool_name,
-                                summary,
-                                input,
-                                respond,
-                            } => {
+                            StreamEvent::PermissionRequest {tool_name,summary,diff,input,respond} => {
                                 if in_tool {
                                     println!();
                                     in_tool = false;
                                 }
-                                print_permission_prompt(&tool_name, &summary, &input);
-                                let line = tokio::select! {
-                                    line = stdin_rx.recv() => line,
-                                    _ = tokio::signal::ctrl_c() => {
-                                        turn_cancel.cancel();
-                                        None
-                                    }
+                                let response = tokio::select! {
+                                    decision = prompt_permission(&tool_name, &summary, &input, diff.as_deref(), &mut stdin_rx) => decision,
+                                    _ = tokio::signal::ctrl_c() => PermissionResponse::Deny,
                                 };
-                                let response = permission_response_from_input(
-                                    &tool_name,
-                                    &input,
-                                    line.as_deref(),
-                                );
-                                let _ = respond.send(response);
-                            }
-                            StreamEvent::PermissionRequestWithDiff {
-                                tool_name,
-                                summary,
-                                diff,
-                                input,
-                                respond,
-                            } => {
-                                if in_tool {
-                                    println!();
-                                    in_tool = false;
-                                }
-                                print_permission_prompt_with_diff(
-                                    &tool_name,
-                                    &summary,
-                                    &diff,
-                                    &input,
-                                );
-                                let line = tokio::select! {
-                                    line = stdin_rx.recv() => line,
-                                    _ = tokio::signal::ctrl_c() => {
-                                        turn_cancel.cancel();
-                                        None
-                                    }
-                                };
-                                let response = permission_response_from_input(
-                                    &tool_name,
-                                    &input,
-                                    line.as_deref(),
-                                );
                                 let _ = respond.send(response);
                             }
                             StreamEvent::Error(e) => {
@@ -573,37 +528,64 @@ fn replay_transcript(messages: &[crate::api::Message], model: &str, keep: usize)
     out
 }
 
-/// Print the permission question for a tool. The answer is read from the
-/// stdin channel by the caller.
-fn print_permission_prompt(tool_name: &str, summary: &str, input: &serde_json::Value) {
-    let summary = crate::utils::sanitize_terminal_text(summary);
-    let always = PermissionResponse::always_allow_label(tool_name, input);
-    print!("\n  \x1b[33m⚡ {summary}\x1b[0m  \x1b[2m(y)es / (n)o / {always}\x1b[0m ");
-    let _ = stdout().flush();
-}
-
-/// Print the permission question with a diff preview.
-fn print_permission_prompt_with_diff(
-    tool_name: &str,
+/// Full output stays in scrollback on pipes. Interactive terminals page
+/// long actions without handing stdin to another process.
+async fn prompt_permission(
+    tool: &str,
     summary: &str,
-    diff: &str,
     input: &serde_json::Value,
-) {
+    diff: Option<&str>,
+    stdin: &mut mpsc::UnboundedReceiver<String>,
+) -> PermissionResponse {
+    use std::io::IsTerminal;
     let summary = crate::utils::sanitize_terminal_text(summary);
-    let diff = crate::utils::sanitize_terminal_text(diff);
-    let always = PermissionResponse::always_allow_label(tool_name, input);
-    println!("\n  \x1b[33m⚡ {summary}\x1b[0m  \x1b[2m(y)es / (n)o / {always}\x1b[0m");
-    println!("\n  \x1b[2m--- Diff Preview ---\x1b[0m");
-
-    let colored_diff = colorize_diff(&diff);
-    for line in colored_diff.lines() {
-        println!("  {line}");
+    let details =
+        crate::permissions::preview(tool, input, diff, &crate::permissions::working_directory());
+    let always = PermissionResponse::always_allow_label(tool, input);
+    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    let interactive = stdout().is_terminal();
+    let page = if interactive {
+        height.saturating_sub(7).max(1) as usize
+    } else {
+        usize::MAX
+    };
+    let lines = if interactive {
+        crate::tui::input::visual_layout(&details, 0, width.saturating_sub(2).max(1) as usize).lines
+    } else {
+        details.split('\n').map(String::from).collect()
+    };
+    let mut first = 0usize;
+    loop {
+        let end = first.saturating_add(page).min(lines.len());
+        println!("\n  \x1b[33m⚡ {summary}\x1b[0m");
+        let body = lines[first..end].join("\n");
+        if diff.is_some() {
+            print!("{}", colorize_diff(&body));
+        } else {
+            println!("{body}");
+        }
+        if lines.len() > page {
+            println!(
+                "Rows {}–{} of {}   + next page   - previous page",
+                first + 1,
+                end,
+                lines.len()
+            );
+        }
+        print!("(y)es  (n) deny & stop  (s)kip  {always}  r <message> redirect > ");
+        let _ = stdout().flush();
+        let line = stdin.recv().await;
+        match line.as_deref().map(str::trim) {
+            Some("") => continue,
+            Some("+") => {
+                if end < lines.len() {
+                    first = end;
+                }
+            }
+            Some("-") => first = first.saturating_sub(page),
+            _ => return permission_response_from_input(tool, input, line.as_deref()),
+        }
     }
-
-    println!("  \x1b[2m--- End Diff ---\x1b[0m\n");
-
-    print!("  Allow? ");
-    let _ = stdout().flush();
 }
 
 /// Interpret a line of input as an answer to a permission prompt.
@@ -615,7 +597,11 @@ fn parse_permission_response(
     let trimmed = line.trim().to_lowercase();
 
     match trimmed.as_str() {
-        "y" | "yes" | "" => PermissionResponse::Allow,
+        "y" | "yes" => PermissionResponse::Allow,
+        "s" | "skip" => PermissionResponse::Skip,
+        _ if trimmed.starts_with("r ") || trimmed.starts_with("redirect ") => {
+            PermissionResponse::Redirect(line.trim().split_once(' ').unwrap().1.trim().to_owned())
+        }
         "a" | "always" => PermissionResponse::always_allow_for(tool_name, input),
         _ => PermissionResponse::Deny,
     }
@@ -634,9 +620,32 @@ fn permission_response_from_input(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn permission_blank_waits_for_explicit_choice_and_redirect_preserves_case() {
+        let input = serde_json::json!({"command":"echo test"});
+        for (line, expected) in [
+            ("s", PermissionResponse::Skip),
+            ("n", PermissionResponse::Deny),
+            (
+                "r Read README.md instead",
+                PermissionResponse::Redirect("Read README.md instead".into()),
+            ),
+        ] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tx.send("\n".into()).unwrap();
+            tx.send(line.into()).unwrap();
+            drop(tx);
+            assert_eq!(
+                prompt_permission("Bash", "test", &input, None, &mut rx).await,
+                expected
+            );
+            assert!(rx.is_empty());
+        }
+    }
+
     #[test]
     fn permission_yes_variants() {
-        for line in ["y\n", "yes\n", "\n", "Y\n"] {
+        for line in ["y\n", "yes\n", "Y\n"] {
             assert_eq!(
                 parse_permission_response(
                     "Write",

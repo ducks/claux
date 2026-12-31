@@ -7,7 +7,7 @@
 pub mod chat;
 pub mod completion;
 pub mod home;
-mod input;
+pub(crate) mod input;
 pub mod markdown;
 mod screen;
 mod tasks;

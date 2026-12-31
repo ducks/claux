@@ -16,7 +16,11 @@ pub fn generate_diff(old: &str, new: &str, path: &str) -> String {
 
     let mut output = format!("--- a/{path}\n+++ b/{path}\n");
 
-    for change in diff.unified_diff().context_radius(3).iter_hunks() {
+    for change in diff
+        .unified_diff()
+        .context_radius(old.len().max(new.len()))
+        .iter_hunks()
+    {
         output.push_str(&format!("{change}"));
     }
 
