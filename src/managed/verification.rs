@@ -289,7 +289,9 @@ impl ChatPlan {
         objective: &str,
         tx: &tokio::sync::mpsc::Sender<StreamEvent>,
         cancel: &CancellationToken,
+        origin: Option<crate::api::types::Origin>,
     ) -> Result<()> {
+        use crate::api::types::Origin;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let path = self.dir.join("latest.json");
         let mut record =
@@ -308,6 +310,13 @@ impl ChatPlan {
                     tx.clone(),
                     cancel.clone(),
                     self.automatic.then_some(self.plan.checks.as_slice()),
+                    if !attempts.is_empty() {
+                        Some(Origin::Harness)
+                    } else if self.automatic {
+                        origin
+                    } else {
+                        Some(origin.unwrap_or(Origin::UserWithInstructions))
+                    },
                 )
                 .await?;
             if cancel.is_cancelled() {

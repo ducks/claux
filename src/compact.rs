@@ -139,6 +139,10 @@ pub const HANDOFF_INTRO: &str = "The following handoff summarizes earlier conver
 
 pub fn is_user_request(message: &Message) -> bool {
     message.role == "user"
+        && !matches!(
+            message.origin,
+            Some(crate::api::types::Origin::Harness | crate::api::types::Origin::Pinned)
+        )
         && match &message.content {
             MessageContent::Text(text) => !text.trim().is_empty(),
             MessageContent::Blocks(blocks) => {
@@ -204,7 +208,12 @@ pub fn recent_tail_start(messages: &[Message], budget: usize) -> usize {
 pub fn summary_text(messages: &[Message]) -> String {
     let mut text = String::new();
     for message in messages {
-        text.push_str(&format!("\n[{}]\n", message.role));
+        let label = if message.origin.is_some() {
+            message.source_label()
+        } else {
+            &message.role
+        };
+        text.push_str(&format!("\n[{label}]\n"));
         match &message.content {
             MessageContent::Text(value) => text.push_str(value),
             MessageContent::Blocks(blocks) => {

@@ -134,8 +134,8 @@ pub async fn run(
                 CommandResult::Text(ref text) if text == "__cost__" => {
                     println!("{}", commands::format_cost(&engine));
                 }
-                CommandResult::Text(ref text) if text == "__context__" => {
-                    println!("{}", commands::format_context(&engine));
+                CommandResult::Context(args) => {
+                    println!("{}", engine.inspect_context(&args));
                 }
                 CommandResult::Text(text) => println!("{text}"),
                 CommandResult::Clear => crossterm::execute!(
@@ -489,6 +489,11 @@ fn replay_transcript(messages: &[crate::api::Message], model: &str, keep: usize)
     }
 
     for msg in &messages[start..] {
+        if msg.origin.is_some() {
+            let text = crate::utils::sanitize_terminal_text(&msg.review_text());
+            out.push_str(&format!("[{}] {text}\n", msg.source_label()));
+            continue;
+        }
         match (msg.role.as_str(), &msg.content) {
             ("user", MessageContent::Text(t)) => {
                 let t = crate::utils::sanitize_terminal_text(t);

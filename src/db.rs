@@ -136,6 +136,12 @@ impl Db {
             [],
         )?;
 
+        match conn.execute("ALTER TABLE messages ADD COLUMN origin TEXT", []) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => return Err(e.into()),
+        }
+
         let migration = conn.unchecked_transaction()?;
         migration.execute_batch(
             "CREATE TABLE IF NOT EXISTS unreadable_messages (
@@ -315,9 +321,17 @@ impl Db {
 
         // Insert the message
         conn.execute(
-            "INSERT INTO messages (session_id, role, content, created_at) 
-             VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
-            [session_id, &message.role, &content_json],
+            "INSERT INTO messages (session_id, role, content, origin, created_at)
+             VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
+            (
+                session_id,
+                &message.role,
+                &content_json,
+                message
+                    .origin
+                    .map(|v| serde_json::to_string(&v))
+                    .transpose()?,
+            ),
         )?;
 
         // Update session metadata
@@ -394,7 +408,7 @@ impl Db {
         let mut last_retained_id = 0_i64;
         {
             let mut stmt = tx.prepare(
-                "SELECT id, role, content FROM messages WHERE session_id = ?1 ORDER BY id",
+                "SELECT id, role, content, origin FROM messages WHERE session_id = ?1 ORDER BY id",
             )?;
             let mut rows = stmt.query([session_id])?;
             while let Some(row) = rows.next()? {
@@ -403,6 +417,11 @@ impl Db {
                 };
                 if row.get::<_, String>(1)? != message.role
                     || row.get::<_, String>(2)? != serde_json::to_string(&message.content)?
+                    || row.get::<_, Option<String>>(3)?
+                        != message
+                            .origin
+                            .map(|v| serde_json::to_string(&v))
+                            .transpose()?
                 {
                     break;
                 }
@@ -416,12 +435,20 @@ impl Db {
         )?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO messages (session_id, role, content, created_at)
-                 VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
+                "INSERT INTO messages (session_id, role, content, origin, created_at)
+                 VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
             )?;
             for message in &messages[retained..] {
                 let content_json = serde_json::to_string(&message.content)?;
-                stmt.execute([session_id, &message.role, &content_json])?;
+                stmt.execute((
+                    session_id,
+                    &message.role,
+                    &content_json,
+                    message
+                        .origin
+                        .map(|v| serde_json::to_string(&v))
+                        .transpose()?,
+                ))?;
             }
         }
         let updated = tx.execute(
@@ -477,19 +504,20 @@ impl Db {
     pub fn get_messages_with_recovery(&self, session_id: &str) -> Result<(Vec<Message>, usize)> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT role, content, id FROM messages WHERE session_id = ?1 ORDER BY id ASC",
+            "SELECT role, content, id, origin FROM messages WHERE session_id = ?1 ORDER BY id ASC",
         )?;
 
         let rows = stmt.query_map([session_id], |row| {
             let role: String = row.get(0)?;
             let content_json: String = row.get(1)?;
             let id: i64 = row.get(2)?;
-            Ok((role, content_json, id))
+            Ok((role, content_json, id, row.get::<_, Option<String>>(3)?))
         })?;
         let mut messages = Vec::new();
         let mut recovered = 0;
         for row in rows {
-            let (role, raw, id) = row?;
+            let (role, raw, id, origin) = row?;
+            let origin = origin.and_then(|value| serde_json::from_str(&value).ok());
             let content = match serde_json::from_str(&raw) {
                 Ok(content) => content,
                 Err(_) => {
@@ -507,7 +535,11 @@ impl Db {
                     )
                 }
             };
-            messages.push(Message { role, content });
+            messages.push(Message {
+                role,
+                content,
+                origin,
+            });
         }
         if recovered > 0 {
             tracing::warn!(
@@ -919,10 +951,12 @@ mod tests {
             .unwrap();
 
         let msg1 = Message {
+            origin: None,
             role: "user".to_string(),
             content: crate::api::types::MessageContent::Text("Hello".to_string()),
         };
         let msg2 = Message {
+            origin: None,
             role: "assistant".to_string(),
             content: crate::api::types::MessageContent::Text("Hi there!".to_string()),
         };
@@ -940,10 +974,12 @@ mod tests {
         use crate::api::types::{ContentBlock, MessageContent};
         vec![
             Message {
+                origin: None,
                 role: "user".to_string(),
                 content: MessageContent::Text("run the tests".to_string()),
             },
             Message {
+                origin: None,
                 role: "assistant".to_string(),
                 content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
                     id: "tu_1".to_string(),
@@ -952,6 +988,7 @@ mod tests {
                 }]),
             },
             Message {
+                origin: None,
                 role: "user".to_string(),
                 content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
                     tool_use_id: "tu_1".to_string(),
@@ -961,6 +998,7 @@ mod tests {
                 }]),
             },
             Message {
+                origin: None,
                 role: "assistant".to_string(),
                 content: MessageContent::Text("All green.".to_string()),
             },
@@ -990,6 +1028,7 @@ mod tests {
 
         // Replacing is a snapshot, not an append
         let compacted = vec![Message {
+            origin: None,
             role: "user".to_string(),
             content: crate::api::types::MessageContent::Text("summary".to_string()),
         }];

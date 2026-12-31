@@ -57,11 +57,15 @@ fn without_provider_reasoning(messages: &[Message]) -> Vec<Message> {
                     .cloned()
                     .collect::<Vec<_>>();
                 (!blocks.is_empty()).then(|| Message {
+                    origin: None,
                     role: message.role.clone(),
                     content: MessageContent::Blocks(blocks),
                 })
             }
-            MessageContent::Text(_) => Some(message.clone()),
+            MessageContent::Text(_) => Some(Message {
+                origin: None,
+                ..message.clone()
+            }),
         })
         .collect()
 }
@@ -319,6 +323,23 @@ mod tests {
             ],
             "messages": messages,
         })
+    }
+
+    #[test]
+    fn context_attribution_is_local_to_claux() {
+        use crate::api::types::Origin;
+        let local = [
+            Message::user("retain").attributed(Origin::Pinned),
+            Message::assistant_text("handoff").attributed(Origin::Summary {
+                folded: 3,
+                retained: 1,
+            }),
+        ];
+        let wire = serde_json::to_value(without_provider_reasoning(&local)).unwrap();
+        assert_eq!(
+            wire,
+            json!([{"role":"user","content":"retain"},{"role":"assistant","content":"handoff"}])
+        );
     }
 
     #[test]
