@@ -169,9 +169,9 @@ fn run_credential_command(
     let mut child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("could not start {command:?}: {error}"))?;
+        .map_err(|error| format!("could not start credential helper: {error}"))?;
 
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -184,26 +184,22 @@ fn run_credential_command(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "{command:?} did not finish within {}s",
+                    "credential helper did not finish within {}s",
                     timeout.as_secs()
                 ));
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("could not wait for {command:?}: {error}"));
+                return Err(format!("could not wait for credential helper: {error}"));
             }
         }
     }
     let output = child
         .wait_with_output()
-        .map_err(|error| format!("could not read output of {command:?}: {error}"))?;
+        .map_err(|error| format!("could not read credential helper output: {error}"))?;
     if !output.status.success() {
-        return Err(format!(
-            "{command:?} exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        return Err(format!("credential helper exited with {}", output.status));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -685,6 +681,14 @@ impl Config {
     }
 
     pub fn resolve_binding(&self, binding: &ModelBinding) -> Result<ResolvedModel> {
+        self.resolve_resume_binding(binding, false)
+    }
+
+    pub fn resolve_resume_binding(
+        &self,
+        binding: &ModelBinding,
+        accept_change: bool,
+    ) -> Result<ResolvedModel> {
         let resolved = if binding.provider == "legacy"
             && binding.profile == format!("legacy:{}", binding.model)
         {
@@ -711,6 +715,11 @@ impl Config {
             );
             self.resolve_profile(&binding.profile)?
         };
+        anyhow::ensure!(
+            accept_change || (resolved.binding.base_url == binding.base_url && resolved.binding.protocol == binding.protocol),
+            "Endpoint or protocol changed for profile '{}'. Restore its settings or review the new destination and run claux --resume <ID> --accept-endpoint-change to share history with it.",
+            binding.profile
+        );
         if resolved.binding != *binding {
             tracing::warn!(profile = %binding.profile, "Session binding updated from current configuration");
         }
@@ -930,7 +939,7 @@ impl Config {
 
         let mut config = if explicit_path.is_some() || global_path.exists() {
             let text = std::fs::read_to_string(&global_path)?;
-            toml::from_str(&text)?
+            parse_config(&text, &global_path)?
         } else {
             Self::default()
         };
@@ -940,8 +949,8 @@ impl Config {
         // Layer project config on top
         let project_path = trust.project_file(".claux.toml");
         if project_path.exists() {
-            let text = std::fs::read_to_string(project_path)?;
-            let project: toml::Value = toml::from_str(&text)?;
+            let text = std::fs::read_to_string(&project_path)?;
+            let project: toml::Value = parse_config(&text, &project_path)?;
             apply_project_overrides(&mut config, &project, trust.is_trusted());
         }
         config.project_trust = Some(trust);
@@ -958,6 +967,32 @@ impl Config {
             .join("claux")
             .join("config.toml")
     }
+}
+
+// TOML errors include the original line and sometimes the offending value.
+fn parse_config<T: serde::de::DeserializeOwned>(text: &str, path: &std::path::Path) -> Result<T> {
+    toml::from_str(text).map_err(|error| {
+        let location = error
+            .span()
+            .and_then(|span| text.get(..span.start))
+            .map(|prefix| {
+                let line = prefix.lines().count()
+                    + usize::from(prefix.is_empty() || prefix.ends_with('\n'));
+                let column = prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    + 1;
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default();
+        anyhow::anyhow!(
+            "Invalid configuration in {}{location}. Check TOML syntax and field types.",
+            path.display()
+        )
+    })
 }
 
 fn apply_project_overrides(config: &mut Config, project: &toml::Value, trusted: bool) {
@@ -1304,14 +1339,14 @@ name = "ollama"
 
     #[cfg(unix)]
     #[test]
-    fn credential_command_reports_failure_status_and_stderr() {
+    fn credential_command_reports_only_failure_status() {
         let error = run_credential_command(
             "echo unlock first >&2; exit 3",
             std::time::Duration::from_secs(5),
         )
         .unwrap_err();
         assert!(error.contains("exit status: 3"), "{error}");
-        assert!(error.contains("unlock first"), "{error}");
+        assert!(!error.contains("unlock first"), "{error}");
     }
 
     #[cfg(unix)]
@@ -1447,6 +1482,20 @@ name = "ollama"
     }
 
     #[test]
+    fn config_diagnostics_omit_values_even_in_error_chains() {
+        for text in [
+            "api_key = 'private-marker' trailing",
+            "max_tokens = 'private-marker'",
+        ] {
+            let error = parse_config::<Config>(text, std::path::Path::new("config.toml"))
+                .err()
+                .unwrap();
+            assert!(!format!("{error:?}").contains("private-marker"));
+            assert!(error.to_string().contains("line 1"));
+        }
+    }
+
+    #[test]
     fn saved_binding_refreshes_transport_and_credentials() {
         let mut config: Config = toml::from_str(
             r#"
@@ -1472,7 +1521,11 @@ name = "ollama"
             .unwrap()
             .context_window = Some(32_000);
 
-        let restored = config.resolve_binding(&binding).unwrap();
+        assert!(config.resolve_binding(&binding).is_err());
+        let restored = config.resolve_resume_binding(&binding, true).unwrap();
+        let mut different_protocol = restored.binding.clone();
+        different_protocol.protocol = OpenAIProtocol::Responses;
+        assert!(config.resolve_binding(&different_protocol).is_err());
         assert_eq!(
             restored.binding.base_url.as_deref(),
             Some("http://changed.invalid/v1")

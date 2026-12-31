@@ -930,6 +930,14 @@ impl PermissionChecker {
             ));
         }
 
+        // Plan is a hard boundary. An Ask could otherwise be promoted by a
+        // hook, user approval, or an external gate. MCP hints are advisory.
+        if self.mode == PermissionMode::Plan && (!is_read_only || tool_name.starts_with("mcp__")) {
+            return PermissionResult::Deny(
+                "Plan mode: write operations and MCP tools are disabled".into(),
+            );
+        }
+
         // Session-level always-allow overrides
         if self.session_allows.contains(tool_name) {
             return PermissionResult::Allow;
@@ -951,26 +959,16 @@ impl PermissionChecker {
 
         // Configured ask rules force a prompt even where the mode would
         // auto-allow; configured allow rules skip the prompt the mode would
-        // show. Plan mode's write denial still applies to allow rules.
+        // show. Hard denials have already been applied.
         if PermissionRules::first_match(&self.rules.ask, tool_name, input).is_some() {
             return Self::ask_for(tool_name, input, AskReason::Rule);
         }
-        if PermissionRules::first_match(&self.rules.allow, tool_name, input).is_some()
-            && (is_read_only || self.mode != PermissionMode::Plan)
-        {
+        if PermissionRules::first_match(&self.rules.allow, tool_name, input).is_some() {
             return PermissionResult::Allow;
         }
 
         match self.mode {
             PermissionMode::Bypass => PermissionResult::Allow,
-
-            PermissionMode::Plan => {
-                if is_read_only {
-                    PermissionResult::Allow
-                } else {
-                    PermissionResult::Deny("Plan mode: write operations are disabled".to_string())
-                }
-            }
 
             PermissionMode::AcceptEdits => {
                 if is_read_only || tool_name == "Write" || tool_name == "Edit" {
@@ -1012,7 +1010,7 @@ impl PermissionChecker {
                 }
             }
 
-            PermissionMode::Default => {
+            PermissionMode::Default | PermissionMode::Plan => {
                 // Network reads disclose request data.
                 if is_read_only && tool_name != "WebFetch" {
                     PermissionResult::Allow
@@ -1058,6 +1056,32 @@ mod tests {
         assert!(matches!(
             checker.check("Write", &input, false),
             PermissionResult::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn plan_denial_precedes_prompts_grants_and_mcp_hints() {
+        let mut checker = PermissionChecker::new(PermissionMode::Plan).with_rules(rules(
+            &["Edit"],
+            &[],
+            &["Write", "Bash"],
+        ));
+        let input = json!({"command":"cargo test"});
+        for tool in ["Write", "Edit", "Bash", "Agent", "mcp__local__lookup"] {
+            let read = tool.starts_with("mcp__");
+            assert!(matches!(
+                checker.check(tool, &input, read),
+                PermissionResult::Deny(_)
+            ));
+            checker.always_allow(tool);
+            assert!(matches!(
+                checker.check(tool, &input, read),
+                PermissionResult::Deny(_)
+            ));
+        }
+        assert!(matches!(
+            checker.check("WebFetch", &input, true),
+            PermissionResult::Ask { .. }
         ));
     }
 

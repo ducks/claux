@@ -552,7 +552,25 @@ impl Db {
     }
 
     /// Delete a session and all its messages.
+    /// Hold through the entire read / execute / save cycle. Never unlink a
+    /// lock file on release, since another process may already have it open.
+    pub fn lock_session(&self, id: &str) -> Result<std::fs::File> {
+        use sha2::{Digest, Sha256};
+        let name = format!("session-{:x}.lock", Sha256::digest(id.as_bytes()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.path.with_file_name(name))?;
+        fs2::FileExt::try_lock_exclusive(&file).with_context(|| {
+            format!("Cannot lock session {id}. Close any other active session writer and retry")
+        })?;
+        Ok(file)
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<()> {
+        let _writer = self.lock_session(id)?;
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
         drop(conn);
@@ -738,6 +756,11 @@ mod tests {
             serde_json::to_value(db.get_archive("s").unwrap()).unwrap(),
             serde_json::to_value(&archive).unwrap()
         );
+        let writer = db.lock_session("s").unwrap();
+        assert!(db.lock_session("s").is_err());
+        assert!(db.delete_session("s").is_err());
+        assert!(db.lock_session("other").is_ok());
+        drop(writer);
         db.delete_session("s").unwrap();
         assert!(db.get_archive("s").unwrap().is_empty());
     }

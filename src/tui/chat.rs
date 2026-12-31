@@ -686,6 +686,7 @@ impl ChatApp {
 pub async fn run(
     engine: &mut Engine,
     session_id: &str,
+    recovered: usize,
     db: &Db,
     terminal: &mut super::terminal::AppTerminal,
     theme: Theme,
@@ -697,7 +698,7 @@ pub async fn run(
     let jobs = engine.jobs();
     jobs.enable();
     let result = run_session(
-        engine, session_id, db, terminal, theme, models, voice, shutdown, args,
+        engine, session_id, recovered, db, terminal, theme, models, voice, shutdown, args,
     )
     .await;
     jobs.shutdown().await;
@@ -708,6 +709,7 @@ pub async fn run(
 async fn run_session(
     engine: &mut Engine,
     session_id: &str,
+    recovered: usize,
     db: &Db,
     terminal: &mut super::terminal::AppTerminal,
     theme: Theme,
@@ -716,17 +718,6 @@ async fn run_session(
     shutdown: &tokio_util::sync::CancellationToken,
     args: &crate::cli::Cli,
 ) -> Result<Action> {
-    // Clear engine state and load this session's messages. repair_history
-    // makes old or crash-interrupted saves API-valid (tool_use/tool_result
-    // pairing) before the engine sends them anywhere.
-    let (existing_messages, recovered) = db.get_messages_with_recovery(session_id)?;
-    let existing_messages = crate::session::repair_history(existing_messages);
-    engine.set_messages(existing_messages);
-    engine
-        .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
-        .await?;
-    engine.set_archive(db.get_archive(session_id)?);
-
     let mut app = ChatApp::new(engine.model(), theme);
     app.status = format!(
         "{} | {} | /help for commands",

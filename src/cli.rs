@@ -60,6 +60,10 @@ pub struct Cli {
     #[arg(long, conflicts_with = "tui")]
     pub resume: Option<String>,
 
+    /// Allow this resumed session to send history to a changed endpoint or protocol
+    #[arg(long, requires = "resume")]
+    pub accept_endpoint_change: bool,
+
     /// Persist a new one-shot session and include its ID in JSON output.
     #[arg(long, requires = "prompt", conflicts_with = "resume")]
     pub persist_session: bool,

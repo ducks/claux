@@ -85,11 +85,26 @@ fn get_db() -> Result<Db> {
     Db::open(&path).context("Failed to open session database")
 }
 
-pub fn create_session_with_model(resolved: &ResolvedModel) -> Result<(String, PathBuf)> {
+pub fn lock_session(id: &str) -> Result<std::fs::File> {
+    get_db()?.lock_session(id)
+}
+
+pub fn check_workspace(saved: &str) -> Result<()> {
+    let current = std::env::current_dir()?.canonicalize()?;
+    let original = Path::new(saved);
+    anyhow::ensure!(original.is_absolute() && original.canonicalize().is_ok_and(|path| path == current),
+        "Resume requires the original working directory {saved:?}. Current directory is {current:?}. Open the original workspace or start a new session.");
+    Ok(())
+}
+
+pub fn create_session_with_model(
+    resolved: &ResolvedModel,
+) -> Result<(String, PathBuf, std::fs::File)> {
     let id = new_session_id();
     let db = get_db()?;
+    let writer = db.lock_session(&id)?;
     db.create_session_with_binding(&id, &resolved.binding, None, None)?;
-    Ok((id.clone(), PathBuf::from(format!("sqlite://{id}"))))
+    Ok((id.clone(), PathBuf::from(format!("sqlite://{id}")), writer))
 }
 
 /// Generate a readable, collision-resistant session identifier.
@@ -142,6 +157,7 @@ pub fn load_session(path: &std::path::Path) -> Result<(SessionMeta, Vec<Message>
         .get_session(&session_id)?
         .ok_or_else(|| anyhow::anyhow!("Session not found: {session_id}"))?;
 
+    check_workspace(&session_info.cwd)?;
     let (messages, recovered_messages) = db.get_messages_with_recovery(&session_id)?;
     let messages = repair_history(messages);
 
@@ -359,6 +375,16 @@ pub fn repair_history(messages: Vec<Message>) -> Vec<Message> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_requires_an_existing_matching_directory() {
+        let here = std::env::current_dir().unwrap();
+        assert!(check_workspace(here.join(".").to_str().unwrap()).is_ok());
+        assert!(check_workspace("").is_err());
+        let other = tempfile::tempdir().unwrap();
+        assert!(check_workspace(other.path().to_str().unwrap()).is_err());
+        assert!(check_workspace(other.path().join("missing").to_str().unwrap()).is_err());
+    }
+
     #[test]
     fn session_prefixes_require_a_unique_match_but_exact_ids_win() {
         let sessions = || {
