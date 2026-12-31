@@ -400,8 +400,7 @@ async fn exchange_code(code: &str, verifier: &str) -> Result<String> {
         .context("exchange OpenRouter authorization code")?;
     let status = response.status();
     if !status.is_success() {
-        let message = response.text().await.unwrap_or_default();
-        bail!("OpenRouter token exchange failed ({status}): {message}");
+        bail!("OpenRouter token exchange failed ({status}). Retry authentication.");
     }
     let response: ExchangeResponse = response
         .json()

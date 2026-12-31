@@ -24,7 +24,7 @@ pub async fn run(
     mut engine: Engine,
     config: &Config,
     plugins: Arc<PluginRegistry>,
-    resumed: Option<String>,
+    resumed: Option<(String, std::fs::File)>,
     mut resolved_model: ResolvedModel,
 ) -> Result<()> {
     // Build system prompt
@@ -41,9 +41,12 @@ pub async fn run(
     // Continue the resumed session, or create a fresh one. Resuming used
     // to create a new session anyway, so every resumed conversation forked
     // into a duplicate and the original never grew.
-    let mut session_path = match resumed {
-        Some(id) => std::path::PathBuf::from(format!("sqlite://{id}")),
-        None => session::create_session_with_model(&resolved_model)?.1,
+    let (mut session_path, mut _writer) = match resumed {
+        Some((id, lock)) => (std::path::PathBuf::from(format!("sqlite://{id}")), lock),
+        None => {
+            let (_, path, lock) = session::create_session_with_model(&resolved_model)?;
+            (path, lock)
+        }
     };
 
     // Persistent stdin reader. Exits on EOF (Ctrl+D) or when the receiver
@@ -159,31 +162,48 @@ pub async fn run(
                 CommandResult::Async(commands::AsyncCommand::Resume(Some(ref prefix))) => {
                     match session::find_session(prefix)? {
                         Some((sid, path)) => {
-                            let (meta, messages) = session::load_session(&path)?;
-                            resolved_model = match meta.model_binding.as_ref() {
-                                Some(binding) => config.resolve_binding(binding)?,
-                                None => config.resolve_model(&meta.model)?,
-                            };
-                            let mut resumed_engine =
-                                crate::build_engine(config, &resolved_model, plugins.clone())
-                                    .await?;
-                            let system_prompt = context::build_system_prompt_for_model(
-                                &resolved_model.binding.model,
-                                Some(&plugins),
-                                &HookTrigger::OnContextBuild,
-                                resolved_model.binding.provider_kind == ProviderKind::Anthropic,
-                                config.is_project_trusted(),
-                            )
-                            .await?;
-                            resumed_engine.set_system_prompt(system_prompt);
-                            resumed_engine.set_messages(messages);
-                            resumed_engine
-                                .prepare_context_estimate(
-                                    &tokio_util::sync::CancellationToken::new(),
+                            if path == session_path {
+                                println!("Already in session {sid}");
+                                continue;
+                            }
+                            let opened = async {
+                                let lock = session::lock_session(&sid)?;
+                                let (meta, messages) = session::load_session(&path)?;
+                                let resolved_model = match meta.model_binding.as_ref() {
+                                    Some(binding) => config.resolve_binding(binding)?,
+                                    None => config.resolve_model(&meta.model)?,
+                                };
+                                let mut resumed_engine =
+                                    crate::build_engine(config, &resolved_model, plugins.clone())
+                                        .await?;
+                                let system_prompt = context::build_system_prompt_for_model(
+                                    &resolved_model.binding.model,
+                                    Some(&plugins),
+                                    &HookTrigger::OnContextBuild,
+                                    resolved_model.binding.provider_kind == ProviderKind::Anthropic,
+                                    config.is_project_trusted(),
                                 )
                                 .await?;
-                            resumed_engine.set_archive(session::load_archive(&path)?);
+                                resumed_engine.set_system_prompt(system_prompt);
+                                resumed_engine.set_messages(messages);
+                                resumed_engine
+                                    .prepare_context_estimate(
+                                        &tokio_util::sync::CancellationToken::new(),
+                                    )
+                                    .await?;
+                                resumed_engine.set_archive(session::load_archive(&path)?);
+                                Ok::<_, anyhow::Error>((resumed_engine, lock))
+                            }
+                            .await;
+                            let (resumed_engine, lock) = match opened {
+                                Ok(opened) => opened,
+                                Err(error) => {
+                                    eprintln!("Cannot resume {sid}: {error}");
+                                    continue;
+                                }
+                            };
                             engine.jobs().shutdown().await;
+                            _writer = lock;
                             engine = resumed_engine;
                             session_path = path;
                             println!(

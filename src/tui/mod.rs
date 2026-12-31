@@ -53,6 +53,7 @@ pub async fn run(
     let mut engine_binding: Option<ModelBinding> = None;
     let mut home_notice = None;
     let mut active_session = None;
+    let mut writer: Option<(String, std::fs::File)> = None;
     let mut forced_shutdown = false;
 
     let app_result: Result<()> = {
@@ -69,6 +70,7 @@ pub async fn run(
                 tracing::debug!("TUI action: {next_action:?}");
                 match next_action {
                     Action::Home => {
+                        writer.take();
                         crate::diagnostics::phase(crate::diagnostics::Phase::Home);
                         let mut home_screen =
                             home::HomeScreen::new(Db::open(&db_path)?, theme, models.clone());
@@ -80,9 +82,24 @@ pub async fn run(
                     }
                     Action::Chat { session_id } => {
                         crate::diagnostics::phase(crate::diagnostics::Phase::Chat);
+                        if writer.as_ref().is_none_or(|(id, _)| id != &session_id) {
+                            match db.lock_session(&session_id) {
+                                Ok(lock) => writer = Some((session_id.clone(), lock)),
+                                Err(error) => {
+                                    home_notice = Some(error.to_string());
+                                    next_action = Action::Home;
+                                    continue;
+                                }
+                            }
+                        }
                         let session = db.get_session(&session_id)?.ok_or_else(|| {
                             anyhow::anyhow!("session {session_id} no longer exists")
                         })?;
+                        if let Err(error) = crate::session::check_workspace(&session.cwd) {
+                            home_notice = Some(error.to_string());
+                            next_action = Action::Home;
+                            continue;
+                        }
                         let resolved = match session.model_binding.as_ref() {
                             Some(binding) => config.resolve_binding(binding),
                             None => config.resolve_model(&session.model).map_err(|error| {
@@ -130,10 +147,18 @@ pub async fn run(
                         )
                         .await?;
                         engine.set_system_prompt(system_prompt);
+                        // Only enable emergency saving once this session's
+                        // complete context has replaced the previous one.
+                        let (messages, recovered) = db.get_messages_with_recovery(&session_id)?;
+                        let archive = db.get_archive(&session_id)?;
+                        engine.set_messages(crate::session::repair_history(messages));
+                        engine.set_archive(archive);
+                        engine.prepare_context_estimate(&shutdown.token).await?;
                         active_session = Some(session_id.clone());
                         next_action = chat::run(
                             engine,
                             &session_id,
+                            recovered,
                             &db,
                             terminal_guard.terminal_mut(),
                             theme,

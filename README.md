@@ -293,8 +293,11 @@ for gateways. `doctor` probes the configured endpoint. Hosted built-ins require
 a key; generic compatible endpoints and Ollama can remain keyless.
 
 The TUI opens on the session browser. Starting a session lets you choose one
-named model profile; opening an existing session restores its exact provider,
-endpoint, protocol, and model:
+named model profile; opening an existing session checks its saved provider,
+endpoint, protocol, and model. If the endpoint or protocol changed, review
+the new destination before sharing history. Use `claux --resume SESSION_ID
+--accept-endpoint-change` to approve the change for that session. Current
+credentials are resolved on each launch. For example:
 
 ```toml
 default_profile = "sonnet"
@@ -534,8 +537,13 @@ working directory; it rejects an explicit `--model` override or a changed
 working directory. History is saved after each one-shot turn, including a
 failed turn when possible. A hard interruption before that save can leave the
 session behind the partial `--transcript` checkpoint; inspect the transcript
-and any tool effects before retrying. Do not run concurrent continuations of
-the same session: session writes are not coordinated across processes.
+and any tool effects before retrying. Interactive resume also requires the
+original workspace. Only one writer can open a session at a time. Close the
+other chat or wait for its turn to finish before resuming.
+
+If a final transcript, session or lifecycle write fails, Claux attempts the
+remaining saves and exits nonzero. JSON output preserves the model outcome
+and includes an `artifact_errors` array when any of those writes fail.
 
 For a supervised one-shot run, `--permission-gate /absolute/path/to/gate`
 requires an external decision for each otherwise-permitted tool call. Claux
@@ -1070,7 +1078,9 @@ ask   = ["Edit(Cargo.toml)", "Read(.env*)"]
 
 Evaluation order for each call:
 
-1. `deny` rules always win, even in `bypass` mode and over a session
+1. Plan mode rejects mutating tools and MCP calls before any grant or
+   prompt. WebFetch requires approval by default in Plan and Default modes.
+   `deny` rules always win, even in `bypass` mode and over a session
    "always allow".
 2. A session "always allow" from an earlier prompt.
 3. `ask` rules force a prompt where the mode would auto-allow.

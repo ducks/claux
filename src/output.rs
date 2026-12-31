@@ -3,9 +3,8 @@ use crate::cost::{CostTracker, UsageSummary};
 use crate::query::{ExecutionTiming, FailureRecord, ToolTraceEntry};
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// One-shot `--output-format json` payload. Written on success and on
 /// failure; `result` is null and `outcome` carries the classified failure
@@ -17,6 +16,8 @@ pub struct OneShotOutput<'a> {
     pub model: &'a str,
     pub usage: UsageSummary,
     pub outcome: TranscriptOutcome<'a>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifact_errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<&'a str>,
 }
@@ -29,6 +30,7 @@ impl<'a> OneShotOutput<'a> {
             model,
             usage: cost.usage_summary(),
             outcome: TranscriptOutcome::Completed { result },
+            artifact_errors: vec![],
             session_id: None,
         }
     }
@@ -45,6 +47,7 @@ impl<'a> OneShotOutput<'a> {
             model,
             usage: cost.usage_summary(),
             outcome: TranscriptOutcome::Error { message, failure },
+            artifact_errors: vec![],
             session_id: None,
         }
     }
@@ -149,45 +152,20 @@ pub fn write_transcript(path: &Path, transcript: &OneShotTranscript<'_>) -> Resu
         })?;
     }
 
-    let partial_path = transcript_partial_path(path);
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("could not stage transcript {}", path.display()))?;
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let mut writer = BufWriter::new(file.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, transcript)?;
+        writer.flush()?;
     }
-    let file = options
-        .open(&partial_path)
-        .with_context(|| format!("could not create transcript {}", partial_path.display()))?;
-    #[cfg(unix)]
-    file.set_permissions({
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::Permissions::from_mode(0o600)
-    })
-    .with_context(|| format!("could not secure transcript {}", path.display()))?;
-    {
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, transcript)
-            .with_context(|| format!("could not write transcript {}", path.display()))?;
-        writer
-            .flush()
-            .with_context(|| format!("could not flush transcript {}", path.display()))?;
-    }
-    std::fs::rename(&partial_path, path).with_context(|| {
-        format!(
-            "could not publish transcript {} from {}",
-            path.display(),
-            partial_path.display()
-        )
-    })?;
+    file.persist(path)
+        .with_context(|| format!("could not publish transcript {}", path.display()))?;
     Ok(())
-}
-
-fn transcript_partial_path(path: &Path) -> PathBuf {
-    let mut partial = path.as_os_str().to_os_string();
-    partial.push(".partial");
-    PathBuf::from(partial)
 }
 
 #[cfg(test)]
@@ -434,6 +412,8 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("transcript.json");
+        let partial = dir.path().join("transcript.json.partial");
+        std::fs::write(&partial, "unrelated").unwrap();
 
         write_transcript(
             &path,
@@ -459,6 +439,6 @@ mod tests {
         let completed: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(completed["outcome"]["status"], "completed");
-        assert!(!transcript_partial_path(&path).exists());
+        assert_eq!(std::fs::read_to_string(partial).unwrap(), "unrelated");
     }
 }

@@ -503,7 +503,7 @@ pub(crate) fn start_model_task(
         "--permission-mode".into(),
         "plan".into(),
     ]);
-    let (_, session) = session::create_session_with_model(resolved)?;
+    let (_, session, _) = session::create_session_with_model(resolved)?;
     let task = Task {
         acceptance: None,
         schema_version: 1,
@@ -668,7 +668,7 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                 Some(m) => config.resolve_model(m)?,
                 None => config.default_resolved_model()?,
             };
-            let (_, session) = session::create_session_with_model(&resolved)?;
+            let (_, session, _) = session::create_session_with_model(&resolved)?;
             let task = Task {
                 schema_version: 1,
                 structured_report: *structured_report || acceptance.is_some(),
@@ -910,6 +910,12 @@ async fn work(dir: &Path) -> Result<()> {
             .chain(crate::secrets::load(&config)?),
         config.strip_agent_sockets,
     );
+    let _writer = session::lock_session(&session::extract_session_id(&task.session))?;
+    let (meta, messages) = session::load_session(&task.session)?;
+    ensure!(
+        meta.model_binding.as_ref() == Some(&task.binding),
+        "Task session binding changed. Create a new task."
+    );
     let resolved = config.resolve_binding(&task.binding)?;
     ensure!(
         resolved.binding == task.binding,
@@ -946,7 +952,6 @@ async fn work(dir: &Path) -> Result<()> {
         system_prompt.push_str(&format!("\nAcceptance criteria: {:?}. The coordinator will run {:?} when you report ready_for_review. Address all criteria and identify any remaining manual review in your report.",plan.criteria,plan.checks));
     }
     engine.set_system_prompt(system_prompt);
-    let (_, messages) = session::load_session(&task.session)?;
     engine.set_messages(messages);
     engine
         .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())

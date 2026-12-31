@@ -47,7 +47,8 @@ pub fn init_config_at(
         String::new()
     };
     let template = add_model_profile(&existing, provider, model)?;
-    toml::from_str::<Config>(&template).context("generated configuration was invalid")?;
+    toml::from_str::<Config>(&template)
+        .map_err(|_| anyhow::anyhow!("generated configuration was invalid"))?;
 
     let temporary = parent.join(format!(".config.toml.{}.tmp", uuid::Uuid::new_v4()));
     let write_result = (|| -> Result<()> {
@@ -89,7 +90,8 @@ fn add_model_profile(
     model: Option<&str>,
 ) -> Result<String> {
     if !existing.trim().is_empty() {
-        toml::from_str::<Config>(existing).context("existing claux configuration is invalid")?;
+        toml::from_str::<Config>(existing)
+            .map_err(|_| anyhow::anyhow!("existing claux configuration is invalid"))?;
     }
     let mut document = if existing.trim().is_empty() {
         let mut document = "# claux configuration\n".parse::<DocumentMut>()?;
@@ -102,7 +104,7 @@ fn add_model_profile(
     } else {
         existing
             .parse::<DocumentMut>()
-            .context("existing configuration is invalid TOML")?
+            .map_err(|_| anyhow::anyhow!("existing configuration is invalid TOML"))?
     };
     migrate_legacy_model(&mut document);
     if document.get("providers").is_none() {

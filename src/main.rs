@@ -302,25 +302,23 @@ async fn run() -> Result<std::process::ExitCode> {
             );
             let (id, path) = session::find_session(prefix)?
                 .ok_or_else(|| anyhow::anyhow!("Session not found: {prefix}"))?;
+            let writer = session::lock_session(&id)?;
             let (meta, messages) = session::load_session(&path)?;
             anyhow::ensure!(
                 meta.recovered_messages == 0,
                 "session contains unreadable messages; inspect it before headless continuation"
             );
-            let saved_cwd = std::path::Path::new(&meta.cwd).canonicalize()?;
-            anyhow::ensure!(
-                saved_cwd == std::env::current_dir()?.canonicalize()?,
-                "resumed one-shot session must use its original working directory"
-            );
             resolved = match meta.model_binding.as_ref() {
-                Some(binding) => config.resolve_binding(binding)?,
+                Some(binding) => {
+                    config.resolve_resume_binding(binding, args.accept_endpoint_change)?
+                }
                 None => config.resolve_model(&meta.model).map_err(|error| {
                     anyhow::anyhow!("session {} model cannot be resolved: {error}", meta.id)
                 })?,
             };
             let archive = session::load_archive(&path)?;
             history = Some((messages, archive));
-            saved_session = Some((id, path));
+            saved_session = Some((id, path, writer));
         } else if args.persist_session {
             saved_session = Some(session::create_session_with_model(&resolved)?);
         }
@@ -409,6 +407,7 @@ async fn run() -> Result<std::process::ExitCode> {
                     .unwrap_or_else(query::FailureRecord::unclassified),
             )
         };
+        let mut artifact_errors = Vec::new();
         if let Some(path) = args.transcript.as_deref() {
             let error = response.as_ref().err().map(ToString::to_string);
             let outcome = match (&response, &error) {
@@ -428,41 +427,54 @@ async fn run() -> Result<std::process::ExitCode> {
                 outcome,
             )
             .with_archive(engine.archive());
-            output::write_transcript(path, &transcript)?;
+            if let Err(error) = output::write_transcript(path, &transcript) {
+                artifact_errors.push(format!("Transcript failed: {error:#}"));
+            }
         }
-        if let Some((_, path)) = saved_session.as_ref() {
+        if let Some((_, path, _)) = saved_session.as_ref() {
             if let Err(error) = session::save_engine(path, &engine) {
-                let recovery = session::write_engine_recovery(path, &engine)?;
-                anyhow::bail!(
-                    "could not save session: {error}; recovery written to {}",
-                    recovery.display()
-                );
+                let recovery = match session::write_engine_recovery(path, &engine) {
+                    Ok(path) => format!("Recovery written to {}", path.display()),
+                    Err(error) => format!("Recovery failed: {error}"),
+                };
+                artifact_errors.push(format!("Session save failed: {error}. {recovery}"));
             }
         }
         if let Some(events) = events.as_ref() {
-            events.finished(response.is_ok()).map_err(|error| anyhow::anyhow!("could not finish lifecycle log: {error}; inspect transcript and tool effects before retrying"))?;
+            if let Err(error) = events.finished(response.is_ok()) {
+                artifact_errors.push(format!("Lifecycle log failed: {error}"));
+            }
         }
+        for error in &artifact_errors {
+            eprintln!("{error}. Inspect tool effects before retrying.");
+        }
+        let saved_ok = artifact_errors.is_empty();
         let json = matches!(
             args.output_format.unwrap_or_default(),
             cli::OutputFormat::Json
         );
         if !json {
-            if let Some((id, _)) = saved_session.as_ref() {
+            if let Some((id, _, _)) = saved_session.as_ref() {
                 eprintln!("Session: {id}");
             }
         }
         match response {
             Ok(response) => {
                 if json {
-                    let output =
+                    let mut output =
                         output::OneShotOutput::new(&response, engine.model(), &engine.cost)
-                            .with_session(saved_session.as_ref().map(|(id, _)| id.as_str()));
+                            .with_session(saved_session.as_ref().map(|(id, _, _)| id.as_str()));
+                    output.artifact_errors = artifact_errors;
                     serde_json::to_writer(std::io::stdout().lock(), &output)?;
                     println!();
                 } else {
                     print!("{response}");
                 }
-                return Ok(ExitCode::SUCCESS);
+                return Ok(if saved_ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
             }
             Err(error) => {
                 let message = error.to_string();
@@ -470,13 +482,14 @@ async fn run() -> Result<std::process::ExitCode> {
                 if json {
                     // Always give supervisors a machine-readable outcome, not
                     // just a stderr string and exit status.
-                    let output = output::OneShotOutput::failed(
+                    let mut output = output::OneShotOutput::failed(
                         engine.model(),
                         &engine.cost,
                         &message,
                         Some(&failure),
                     )
-                    .with_session(saved_session.as_ref().map(|(id, _)| id.as_str()));
+                    .with_session(saved_session.as_ref().map(|(id, _, _)| id.as_str()));
+                    output.artifact_errors = artifact_errors;
                     serde_json::to_writer(std::io::stdout().lock(), &output)?;
                     println!();
                 }
@@ -511,18 +524,21 @@ async fn run() -> Result<std::process::ExitCode> {
 
     // Resume a previous session if requested. The matched id is handed to
     // the REPL so it continues that session instead of forking a new one.
-    let mut resumed_id: Option<String> = None;
+    let mut resumed_id = None;
     let mut resolved_model = requested_model;
     let mut resumed_messages = None;
     if let Some(ref session_id) = args.resume {
         match session::find_session(session_id)? {
             Some((sid, path)) => {
+                let writer = session::lock_session(&sid)?;
                 let (meta, messages) = session::load_session(&path)?;
                 if meta.recovered_messages > 0 {
                     eprintln!("Warning: recovered session with {} unreadable message(s) replaced by placeholders; original rows retained in the database.", meta.recovered_messages);
                 }
                 resolved_model = match meta.model_binding.as_ref() {
-                    Some(binding) => config.resolve_binding(binding)?,
+                    Some(binding) => {
+                        config.resolve_resume_binding(binding, args.accept_endpoint_change)?
+                    }
                     None => config.resolve_model(&meta.model).map_err(|error| {
                         anyhow::anyhow!(
                             "Session {} uses legacy model '{}', which cannot be resolved: {error}. \
@@ -540,7 +556,7 @@ async fn run() -> Result<std::process::ExitCode> {
                     meta.cwd
                 );
                 resumed_messages = Some(messages);
-                resumed_id = Some(sid);
+                resumed_id = Some((sid, writer));
             }
             None => {
                 anyhow::bail!("Session not found: {session_id}");
@@ -554,7 +570,7 @@ async fn run() -> Result<std::process::ExitCode> {
         engine
             .prepare_context_estimate(&tokio_util::sync::CancellationToken::new())
             .await?;
-        if let Some(id) = resumed_id.as_ref() {
+        if let Some((id, _)) = resumed_id.as_ref() {
             engine.set_archive(session::load_archive(&std::path::PathBuf::from(format!(
                 "sqlite://{id}"
             )))?);

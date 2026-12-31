@@ -387,7 +387,9 @@ impl HomeScreen {
 
         match key.code {
             KeyCode::Char('y') => {
-                self.db.delete_session(&session_id)?;
+                if let Err(error) = self.db.delete_session(&session_id) {
+                    self.set_notice(error.to_string());
+                }
                 self.mode = Mode::Browse;
                 self.reload()?;
             }

@@ -9,8 +9,9 @@ use std::{
     sync::mpsc,
 };
 
-fn run(home: &Path, config: &Path, args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_claux"))
+fn isolated(home: &Path, config: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_claux"));
+    command
         .current_dir(home)
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
@@ -18,10 +19,12 @@ fn run(home: &Path, config: &Path, args: &[&str]) -> Value {
         .env("CLAUX_TEST_KEY", "fixture")
         .env("UNRECOGNIZED_SETTING", "new-private-value")
         .arg("--config")
-        .arg(config)
-        .args(args)
-        .output()
-        .unwrap();
+        .arg(config);
+    command
+}
+
+fn run(home: &Path, config: &Path, args: &[&str]) -> Value {
+    let output = isolated(home, config).args(args).output().unwrap();
     assert!(
         output.status.success(),
         "{}",
@@ -35,8 +38,10 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
+    let (started, waiting) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        for n in 0..2 {
+        for n in 0..3 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut len = 0;
@@ -54,6 +59,12 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
             reader.read_exact(&mut body).unwrap();
             tx.send(serde_json::from_slice::<Value>(&body).unwrap())
                 .unwrap();
+            if n == 1 {
+                started.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
             let chunk = json!({"choices":[{"index":0,"delta":{"content":format!("answer-{n}")},"finish_reason":"stop"}]});
             let payload = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
@@ -89,12 +100,68 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
         .any(|event| event["event"] == "model_request"));
     assert!(!event_text.contains("first prompt"));
     assert!(!event_text.contains("answer-0"));
+    let other = home.path().join("other");
+    fs::create_dir(&other).unwrap();
+    for extra in [vec![], vec!["-p", "wrong project"]] {
+        let output = isolated(home.path(), &config)
+            .current_dir(&other)
+            .args(["--resume", id])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("original working directory"));
+    }
+    let changed = format!("http://127.0.0.1:{port}/v2");
+    let rejected = isolated(home.path(), &config)
+        .args(["--resume", id, "--base-url", &changed, "-p", "blocked"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("--accept-endpoint-change"));
+
+    let active = isolated(home.path(), &config)
+        .args([
+            "--resume",
+            id,
+            "-p",
+            "preserved turn",
+            "--output-format",
+            "json",
+            "--transcript",
+        ])
+        .arg(&other)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    waiting
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let concurrent = isolated(home.path(), &config)
+        .args(["--resume", id, "-p", "concurrent"])
+        .output()
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(!concurrent.status.success());
+    assert!(String::from_utf8_lossy(&concurrent.stderr).contains("Cannot lock session"));
+    let failed = active.wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    let result: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(result["result"], "answer-1");
+    assert!(result["artifact_errors"][0]
+        .as_str()
+        .unwrap()
+        .contains("Transcript"));
     let second = run(
         home.path(),
         &config,
         &[
             "--print",
             "second prompt",
+            "--base-url",
+            &changed,
+            "--accept-endpoint-change",
             "--resume",
             id,
             "--output-format",
@@ -102,7 +169,8 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
         ],
     );
     assert_eq!(second["session_id"], id);
-    assert_eq!(second["result"], "answer-1");
+    assert_eq!(second["result"], "answer-2");
+    let _initial = rx.recv().unwrap();
     let _first = rx.recv().unwrap();
     let request = rx.recv().unwrap();
     let messages = request["messages"].to_string();
@@ -110,6 +178,8 @@ fn one_shot_session_persists_and_resumes_with_prior_history() {
     assert!(messages.contains("first prompt [redacted]"));
     assert!(!messages.contains("new-private-value"));
     assert!(messages.contains("answer-0"));
+    assert!(messages.contains("preserved turn"));
+    assert!(messages.contains("answer-1"));
     assert!(messages.contains("second prompt"));
     worker.join().unwrap();
 }
