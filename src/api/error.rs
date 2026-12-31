@@ -222,7 +222,7 @@ pub(super) fn cancelled_error() -> anyhow::Error {
 }
 
 /// Classify an HTTP status plus provider-declared error type.
-fn classify(status: Option<StatusCode>, error_type: Option<&str>) -> ApiFailureKind {
+pub(super) fn classify(status: Option<StatusCode>, error_type: Option<&str>) -> ApiFailureKind {
     if status == Some(StatusCode::PAYLOAD_TOO_LARGE) {
         return ApiFailureKind::ContextExceeded;
     }

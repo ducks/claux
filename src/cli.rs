@@ -191,6 +191,22 @@ pub enum CliCommand {
         /// Session ID or unique prefix
         session: String,
     },
+    /// Evaluate typed decision questions from a JSON file or stdin
+    #[command(visible_alias = "systemone")]
+    Decide {
+        /// JSON request, defaulting to standard input
+        #[arg(default_value = "-")]
+        input: PathBuf,
+        /// Decision model ID, overriding the request model
+        #[arg(long)]
+        model: Option<String>,
+        /// Full compatible endpoint URL. Defaults to OpenRouter Decisions
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Read the bearer key from this variable (required for custom endpoints)
+        #[arg(long, requires = "endpoint")]
+        api_key_env: Option<String>,
+    },
     /// Authenticate claux with a model provider
     Auth {
         #[command(subcommand)]

@@ -1,4 +1,5 @@
 pub(crate) mod anthropic;
+pub(crate) mod decisions;
 pub(crate) mod error;
 pub(crate) mod openai_compat;
 pub(crate) mod openai_responses;

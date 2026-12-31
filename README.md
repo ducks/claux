@@ -365,6 +365,64 @@ prefill without removing cancellation or finite network bounds. See the
 [large-context guide](docs/large-context.md) for configuration, offline scale
 checks, and current storage/rendering costs.
 
+## Decision models
+
+Use `claux decide` (alias `claux systemone`) for one independent, typed
+judgment request. It sends only the supplied model, state and questions.
+It does not load project instructions, run tools or create a chat session.
+Review the JSON for sensitive data before sending it.
+
+By default Claux calls [OpenRouter Decisions](https://openrouter.ai/docs/guides/features/decisions)
+using `OPENROUTER_API_KEY` or the key saved by `claux auth login openrouter`.
+Choose a model that supports the requested question types.
+
+```sh
+claux decide --model liquid/d1.1 <<'JSON'
+{
+  "state": {"service": "checkout", "observation": "Two synthetic payments failed."},
+  "questions": {
+    "triage": {
+      "type": "choice",
+      "instructions": "What should the operator do next?",
+      "criteria": {
+        "page": "There is confirmed customer impact.",
+        "investigate": "The signal needs corroboration.",
+        "close": "The signal is confirmed benign."
+      }
+    }
+  }
+}
+JSON
+```
+
+Pass a file instead of stdin with `claux decide request.json`. The
+`--model` option overrides the JSON `model` field. State can be text, an
+object or an array. Each named question needs a nonempty instruction string
+in `instructions`. The supported judgment types are
+
+| Type | Criteria | Answer |
+| --- | --- | --- |
+| `choice` | Two or more named descriptions | One option in `choice` |
+| `multi_choice` | Two or more named descriptions | An array in `choices` |
+| `score` | Ordered descriptions from lowest to highest | A potentially fractional, zero-based `score` |
+| `noul` | Optional descriptions keyed by `true` and `false` | Probability of true in `noul` |
+
+For a compatible [System One endpoint](https://docs.system-one.dev/en/docs/api),
+provide the full URL and explicitly name the credential variable. Claux
+never selects the saved OpenRouter key for a custom destination.
+
+```sh
+claux systemone request.json --endpoint https://router.huggingface.co/v1/systemone --api-key-env HF_TOKEN
+```
+
+Successful responses go to stdout as JSON. Look up the answer by name
+(e.g. `answers.triage.choice`) and handle `type: refusal` explicitly.
+Optional probabilities, confidence, cost and usage are preserved when
+reported. Invalid answers fail with exit 15. Authentication failures exit
+12 and network failures exit 17. Request and response bodies are each
+limited to 2 MiB. Requests time out after 60 seconds without automatic
+retries or redirects. HTTPS is required except on loopback.
+
 ## Auth
 
 OpenRouter users can authorize Claux without manually copying an API key:
