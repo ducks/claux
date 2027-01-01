@@ -1001,7 +1001,12 @@ async fn work(dir: &Path) -> Result<()> {
     let (response, collected) = loop {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let outcome = tokio::join!(
-            engine.submit_streaming(&next, tx, cancel.clone()),
+            engine.submit_streaming_as(
+                &next,
+                tx,
+                cancel.clone(),
+                (!attempts.is_empty()).then_some(crate::api::types::Origin::Harness)
+            ),
             collect_events(dir.to_owned(), rx, cancel.clone())
         );
         let Some(plan) = &task.acceptance else {

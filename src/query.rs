@@ -1,4 +1,5 @@
 pub(crate) mod goal;
+mod inspector;
 mod tool_markup;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::api::types::ImageSource;
+use crate::api::types::{ImageSource, Origin};
 #[cfg(test)]
 use crate::api::ProviderStream;
 use crate::api::{ApiEvent, ApiFailure, ApiFailureKind, ContentBlock, Message, Provider};
@@ -111,6 +112,8 @@ pub struct Engine {
     fixed_context_overhead: usize,
     /// Short audit summary for the most recently completed compaction.
     last_compaction_notice: Option<String>,
+    /// Transient additions to the last chat request, never saved into history.
+    last_round_instructions: Option<String>,
     /// Why the most recent turn failed, if it did.
     last_failure: Option<FailureRecord>,
     /// Base delay for transient-failure backoff; tests shrink it.
@@ -293,7 +296,7 @@ fn format_compaction_notice(
     let after_percent = after_tokens.saturating_mul(100) / context_window.max(1);
     format!(
         "Compacted via {strategy}: {} → {} messages; context ~{} → ~{} tokens \
-         ({}% → {}% of {}; ~{} freed)",
+         ({}% → {}% of {}; ~{} freed). Review with /context summary",
         before_messages,
         after_messages,
         before_tokens,
@@ -428,6 +431,7 @@ impl Engine {
             last_request_usage: None,
             fixed_context_overhead,
             last_compaction_notice: None,
+            last_round_instructions: None,
             last_failure: None,
             goal: None,
             verification: Default::default(),
@@ -476,6 +480,7 @@ impl Engine {
             last_request_usage: None,
             fixed_context_overhead,
             last_compaction_notice: None,
+            last_round_instructions: None,
             last_failure: None,
             goal: None,
             verification: Default::default(),
@@ -547,11 +552,14 @@ impl Engine {
         let result = checkpoint.undo()?;
         self.last_checkpoint = None;
         self.provider.reset_session();
-        self.append_message(Message::user(
-            "[Claux checkpoint] The user invoked /undo-turn. The previous turn's \
+        self.append_message(
+            Message::user(
+                "[Claux checkpoint] The user invoked /undo-turn. The previous turn's \
              checkpointed filesystem changes were reverted. Re-read affected files \
              before relying on the previous turn's results.",
-        ));
+            )
+            .attributed(Origin::Harness),
+        );
         Ok(result)
     }
 
@@ -709,6 +717,7 @@ impl Engine {
         crate::secrets::current().scrub(&mut prompt);
         self.system_prompt_tokens = compact::count_tokens(&prompt);
         self.system_prompt = prompt;
+        self.last_round_instructions = None;
     }
 
     pub(crate) fn enable_task_report(&mut self) {
@@ -825,6 +834,8 @@ impl Engine {
             crate::secrets::current().message(m);
         }
         self.goal = None;
+        self.last_round_instructions = None;
+        self.last_compaction_notice = None;
         self.verification.reset();
         self.provider.reset_session();
         self.permissions.reset_session();
@@ -1134,7 +1145,7 @@ impl Engine {
     ) -> Result<String> {
         self.last_compaction_notice = None;
         anyhow::ensure!(!cancel.is_cancelled(), "Compaction cancelled by user");
-        if self.messages.is_empty() {
+        if self.messages.len() == self.pin_count() {
             return Ok("Nothing to compact.".to_string());
         }
 
@@ -1153,6 +1164,7 @@ impl Engine {
         continuation: Continuation,
     ) -> Result<String> {
         let old_count = messages.len();
+        let pins = self.pin_count();
         let context_window = self.context_window;
         let worker_cancel = cancel.clone();
         let preparation = tokio::task::spawn_blocking(move || {
@@ -1166,7 +1178,7 @@ impl Engine {
                 "Compaction cancelled by user"
             );
             let tail_budget = (context_window / 8).min(16_000).min(old_message_tokens / 3);
-            let tail_start = compact::recent_tail_start(&messages, tail_budget);
+            let tail_start = pins + compact::recent_tail_start(&messages[pins..], tail_budget);
             Ok::<_, anyhow::Error>((messages, old_message_tokens, tail_start))
         });
         let (messages, old_message_tokens, tail_start) = tokio::select! {
@@ -1175,21 +1187,26 @@ impl Engine {
             result = preparation => result??,
         };
         let summary = self
-            .summarize_bounded(&messages[..tail_start], cancel)
+            .summarize_bounded(&messages[pins..tail_start], cancel)
             .await?;
-        let mut compacted = vec![
-            Message::user(compact::HANDOFF_INTRO),
-            Message::assistant_text(&summary),
-        ];
+        let mut compacted = messages[..pins].to_vec();
+        compacted.push(Message::user(compact::HANDOFF_INTRO).attributed(Origin::Harness));
+        compacted.push(
+            Message::assistant_text(&summary).attributed(Origin::Summary {
+                folded: tail_start - pins,
+                retained: messages.len() - tail_start,
+            }),
+        );
         compacted.extend_from_slice(&messages[tail_start..]);
         if continuation == Continuation::ResumeTask
             && compacted
                 .last()
                 .is_some_and(|message| message.role == "assistant")
         {
-            compacted.push(Message::user(
-                "Continue with the outstanding task described above.",
-            ));
+            compacted.push(
+                Message::user("Continue with the outstanding task described above.")
+                    .attributed(Origin::Harness),
+            );
         }
         if compact::estimate_tokens(&compacted) >= old_message_tokens {
             self.provider.reset_session();
@@ -1364,6 +1381,10 @@ impl Engine {
             crate::secrets::current().message(m);
         }
         self.messages = messages;
+        self.reset_context_baseline();
+    }
+
+    fn reset_context_baseline(&mut self) {
         *self.token_prefix.get_mut().expect("token cache poisoned") = TokenEstimates::default();
         self.provider.reset_session();
         // The baseline describes a conversation that no longer exists. Keeping
@@ -1552,6 +1573,16 @@ impl Engine {
         tx: mpsc::Sender<StreamEvent>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
+        self.submit_streaming_as(user_input, tx, cancel, None).await
+    }
+
+    pub(crate) async fn submit_streaming_as(
+        &mut self,
+        user_input: &str,
+        tx: mpsc::Sender<StreamEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+        origin: Option<Origin>,
+    ) -> Result<()> {
         self.start_recording();
         self.begin_checkpoint();
         let user_cancel = cancel.clone();
@@ -1560,11 +1591,13 @@ impl Engine {
         } else {
             None
         };
+        let origin = resumed.as_ref().map(|_| Origin::Harness).or(origin);
         let user_input = resumed.as_deref().unwrap_or(user_input);
         let result = if let Some(plan) = self.verification.next.take() {
-            plan.execute(self, user_input, &tx, &cancel).await
+            plan.execute(self, user_input, &tx, &cancel, origin).await
         } else {
-            let message = self.take_user_message(user_input);
+            let mut message = self.take_user_message(user_input);
+            message.origin = origin;
             self.run_turn(message, tx, true, cancel).await
         };
         if let Some(mut goal) = self.goal.take() {
@@ -1631,7 +1664,7 @@ impl Engine {
                 goal.steer(&text);
             }
             let _ = tx.send(StreamEvent::SteeringSent(text.clone())).await;
-            self.verified_round(&text, tx.clone(), cancel.clone(), None)
+            self.verified_round(&text, tx.clone(), cancel.clone(), None, None)
                 .await?;
         }
         Ok(())
@@ -1643,8 +1676,10 @@ impl Engine {
         tx: mpsc::Sender<StreamEvent>,
         cancel: tokio_util::sync::CancellationToken,
         checks: Option<&[String]>,
+        origin: Option<Origin>,
     ) -> Result<()> {
-        let message = self.take_user_message(prompt);
+        let mut message = self.take_user_message(prompt);
+        message.origin = origin;
         self.verification.active_checks = checks.map(|list| list.to_vec());
         let result = self.run_turn(message, tx, true, cancel).await;
         self.verification.active_checks = None;
@@ -1792,6 +1827,10 @@ impl Engine {
             let model_started = Instant::now();
             let _ = tx.send(StreamEvent::ModelRequest).await;
             self.cost.rounds += 1;
+            self.last_round_instructions = effective_system_prompt
+                .as_deref()
+                .and_then(|prompt| prompt.strip_prefix(&self.system_prompt))
+                .map(|extra| extra.trim_start().to_owned());
             let stream_result = self
                 .provider
                 .stream(
@@ -2343,7 +2382,7 @@ impl Engine {
                                     "Continuing unfinished work. Use Ctrl+C to interrupt.".into(),
                                 ))
                                 .await;
-                            self.append_message(Message::user(&prompt));
+                            self.append_message(Message::user(&prompt).attributed(Origin::Harness));
                             self.checkpoint_transcript();
                             continue;
                         }
@@ -4137,6 +4176,10 @@ mod tests {
         assert!(systems[1].starts_with("base system prompt\n\n"));
         assert!(systems[1].contains("before any tools executed"));
         assert!(systems[1].contains("Reissue the entire intended tool-call batch"));
+        assert!(engine
+            .inspect_context("harness")
+            .contains("Reissue the entire intended tool-call batch"));
+        assert!(!engine.inspect_context("system").contains("Reissue"));
 
         let MessageContent::Blocks(blocks) = &engine.messages()[1].content else {
             panic!("expected assistant blocks");
@@ -4542,6 +4585,7 @@ mod tests {
             cost: CostTracker::new("test"),
             last_request_usage: None,
             last_compaction_notice: None,
+            last_round_instructions: None,
             last_failure: None,
             goal: None,
             verification: Default::default(),
@@ -4637,6 +4681,7 @@ mod tests {
             cost: CostTracker::new("test"),
             last_request_usage: None,
             last_compaction_notice: None,
+            last_round_instructions: None,
             last_failure: None,
             goal: None,
             verification: Default::default(),
@@ -5978,6 +6023,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_pins_and_summary_survive_auto_compaction_and_sqlite_resume() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut engine = Engine::for_tests(
+            Box::new(RecordingSummaryProvider {
+                resets: resets.clone(),
+                requests: requests.clone(),
+                summary: "Review the parser.".into(),
+            }),
+            SteeringQueue::default(),
+            PermissionMode::Default,
+        );
+        engine.append_message(Message::user("older task"));
+        engine.append_message(Message::assistant_text(&"investigation ".repeat(2000)));
+        engine.append_message(Message::user("latest correction"));
+        engine.pin("Preserve the ABI.").unwrap();
+        assert!(engine.pin("Preserve the ABI.").is_err());
+        assert!(engine.pin(&"x".repeat(4097)).is_err());
+        engine.auto_compact_threshold = 0.001;
+        let notice = engine
+            .maybe_auto_compact_with_cancel(
+                &tokio_util::sync::CancellationToken::new(),
+                Continuation::AwaitUserTurn,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(notice.contains("/context summary"));
+        assert!(engine
+            .inspect_context("summary")
+            .contains("Review the parser."));
+        assert!(!engine.inspect_context("messages").contains("older task"));
+        assert!(engine.inspect_context("archive").contains("older task"));
+        assert!(engine.inspect_context("archived 1").contains("older task"));
+        assert!(engine
+            .inspect_context("messages")
+            .contains("latest correction"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("session.db")).unwrap();
+        db.create_session("test", "model", None, None).unwrap();
+        db.save_conversation("test", engine.messages(), None, engine.archive())
+            .unwrap();
+        engine.set_messages(crate::session::repair_history(
+            db.get_messages("test").unwrap(),
+        ));
+        engine.set_archive(db.get_archive("test").unwrap());
+        assert!(engine.inspect_context("pins").contains("Preserve the ABI."));
+        assert!(engine
+            .inspect_context("summary")
+            .contains("Review the parser."));
+        assert!(engine.inspect_context("messages").contains("harness"));
+        assert!(engine
+            .inspect_context("summary")
+            .contains("2 summarized · 1 retained"));
+        engine.append_message(Message::assistant_text(&"more work ".repeat(2000)));
+        engine.compact().await.unwrap();
+        assert_eq!(engine.pin_count(), 1);
+        assert!(engine
+            .inspect_context("show 1")
+            .contains("Preserve the ABI."));
+        assert!(!serde_json::to_string(&*requests.lock().unwrap())
+            .unwrap()
+            .contains("Preserve the ABI."));
+        let before = resets.load(Ordering::SeqCst);
+        let tokens = engine.estimated_context_tokens();
+        assert!(engine.unpin("0").is_err());
+        engine.unpin("1").unwrap();
+        assert!(resets.load(Ordering::SeqCst) > before);
+        assert!(engine.estimated_context_tokens() < tokens);
+        assert!(!engine
+            .inspect_context("messages")
+            .contains("Preserve the ABI."));
+        assert!(engine
+            .inspect_context("archive")
+            .contains("Preserve the ABI."));
+        engine.set_messages(vec![]);
+        assert!(engine.inspect_context("summary").contains("No recorded"));
+    }
+
+    #[test]
+    fn context_inspection_is_read_only_paged_and_hides_private_blocks() {
+        let mut engine = Engine::for_tests(
+            Box::new(MockProvider),
+            SteeringQueue::default(),
+            PermissionMode::Default,
+        );
+        engine.set_system_prompt("base prompt".into());
+        engine.append_message(Message::user(compact::HANDOFF_INTRO));
+        engine.append_message(Message::assistant_text("fake summary"));
+        engine.append_message(Message::assistant_blocks(vec![
+            ContentBlock::Reasoning {
+                text: Some("private state".into()),
+                details: vec![],
+            },
+            ContentBlock::Image {
+                source: ImageSource {
+                    source_type: "base64".into(),
+                    media_type: "image/png".into(),
+                    data: "private image".into(),
+                },
+            },
+            ContentBlock::Text {
+                text: "\x1b[2Jvisible".into(),
+            },
+        ]));
+        engine.append_message(Message::user(&format!("{}last page", "界".repeat(3200))));
+        engine.append_message(Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_use_id: "a".into(),
+            content: "result text".into(),
+            is_error: None,
+            images: vec![],
+        }]));
+        for _ in 0..6 {
+            engine.append_message(Message::user("one more"));
+        }
+        let original = serde_json::to_value(engine.messages()).unwrap();
+        assert!(engine.inspect_context("system").contains("base prompt"));
+        assert!(engine.inspect_context("tools").contains("input_schema"));
+        assert!(engine.inspect_context("messages").contains("tool result"));
+        assert!(engine.inspect_context("messages 2").contains("#11"));
+        assert!(engine.inspect_context("summary").contains("No recorded"));
+        let shown = engine.inspect_context("show 3");
+        assert!(!shown.contains("private") && !shown.contains('\x1b') && shown.contains("visible"));
+        assert!(engine.inspect_context("show 4 2").contains("last page"));
+        assert!(engine.inspect_context("show 0").contains("positive"));
+        assert!(engine
+            .inspect_context(&format!("messages {}", usize::MAX))
+            .contains("Choose a page"));
+        assert_eq!(serde_json::to_value(engine.messages()).unwrap(), original);
+        assert_eq!(engine.archive().len(), 11);
+    }
+
+    #[tokio::test]
     async fn repeated_compaction_and_resume_retain_current_handoff() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let resets = Arc::new(AtomicUsize::new(0));
@@ -6269,6 +6448,7 @@ mod tests {
             cost: CostTracker::new("test"),
             last_request_usage: None,
             last_compaction_notice: None,
+            last_round_instructions: None,
             last_failure: None,
             goal: None,
             verification: Default::default(),
@@ -6357,6 +6537,7 @@ mod tests {
             cost: CostTracker::new("test"),
             last_request_usage: None,
             last_compaction_notice: None,
+            last_round_instructions: None,
             last_failure: None,
             goal: None,
             verification: Default::default(),

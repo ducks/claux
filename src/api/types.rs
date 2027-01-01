@@ -4,9 +4,22 @@ use serde::{Deserialize, Serialize};
 /// tools, since tool messages are text-only in the OpenAI API families.
 pub const IMAGES_FROM_TOOLS_NOTE: &str = "Image content attached from tool results above.";
 
+/// Local attribution for messages whose provider role alone is misleading.
+/// Older sessions omit this and use the role and content block types.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Harness,
+    Summary { folded: usize, retained: usize },
+    Pinned,
+    UserWithInstructions,
+}
+
 /// A message in the conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     pub role: String,
     pub content: MessageContent,
 }
@@ -115,8 +128,29 @@ impl Usage {
 }
 
 impl Message {
+    pub fn attributed(mut self, origin: Origin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        match self.origin {
+            Some(Origin::Harness) => "harness",
+            Some(Origin::Summary { .. }) => "model summary",
+            Some(Origin::Pinned) => "user pin",
+            Some(Origin::UserWithInstructions) => "user + harness",
+            None if self.role == "assistant" => "model",
+            None if matches!(&self.content, MessageContent::Blocks(blocks) if blocks.iter().any(|b| matches!(b, ContentBlock::ToolResult { .. }))) => {
+                "tool result"
+            }
+            None if self.role == "user" => "user",
+            None => "other",
+        }
+    }
+
     pub fn user(text: &str) -> Self {
         Self {
+            origin: None,
             role: "user".to_string(),
             content: MessageContent::Text(text.to_string()),
         }
@@ -124,6 +158,7 @@ impl Message {
 
     pub fn assistant_text(text: &str) -> Self {
         Self {
+            origin: None,
             role: "assistant".to_string(),
             content: MessageContent::Text(text.to_string()),
         }
@@ -139,6 +174,7 @@ impl Message {
                 .map(|source| ContentBlock::Image { source }),
         );
         Self {
+            origin: None,
             role: "user".to_string(),
             content: MessageContent::Blocks(blocks),
         }
@@ -146,6 +182,7 @@ impl Message {
 
     pub fn assistant_blocks(blocks: Vec<ContentBlock>) -> Self {
         Self {
+            origin: None,
             role: "assistant".to_string(),
             content: MessageContent::Blocks(blocks),
         }
@@ -153,6 +190,7 @@ impl Message {
 
     pub fn tool_results(results: Vec<ContentBlock>) -> Self {
         Self {
+            origin: None,
             role: "user".to_string(),
             content: MessageContent::Blocks(results),
         }

@@ -748,6 +748,23 @@ turns write the partial transcript before returning the error. Failures before
 the engine starts, such as invalid configuration, cannot produce a transcript.
 Claux creates transcript files with private permissions on Unix.
 
+### Inspecting and pinning context
+
+In the REPL or TUI, run `/context` for token estimates, headroom, active and archived message counts, and a guide to the views. Inspecting context runs locally and adds nothing to the model conversation.
+
+| View | What it shows |
+| --- | --- |
+| `/context messages` · `/context show 3` | Active messages with sources and token estimates, or the contents of message 3 |
+| `/context summary` | Current automatic or manual handoff, including how many messages were summarized and retained |
+| `/context archive` · `/context archived 3` | Original saved events, including messages that left active context |
+| `/context system` · `/context harness` | Base system prompt and the temporary instructions added to the most recent chat request in this run |
+| `/context tools` | Registered tool descriptions and input schemas |
+| `/context pins` | Numbered instructions kept across compaction |
+
+Append a page number to a view, for example `/context show 3 2`. The inspector labels user input, model replies, tool results, and Claux-generated messages separately. Older sessions without source metadata fall back to provider roles and content types. Images and private provider reasoning appear as placeholders. The views can contain sensitive project text or tool output.
+
+Use `/pin Preserve the public API` to keep an instruction at the front of the session as a user message. Pins count toward the context budget and stay outside the summarizer. Each session allows up to 16 pins of up to 4,096 bytes each, together limited to 4,096 estimated tokens or one eighth of the model window, whichever is smaller. Use `/pin` to list them and `/unpin 1` to remove the first one. Removing a pin leaves its original archive entry and any later references intact.
+
 ### Conversation compaction and archives
 
 Auto-compaction budgets the incoming prompt, system prompt, tool schemas, and
@@ -806,7 +823,9 @@ accordingly.
 | `/cost` | Token usage and estimated cost |
 | `/compact` | Summarize conversation to free context |
 | `/auto` | Toggle auto permission mode for this session |
-| `/context` | Show context utilization, threshold, and remaining headroom |
+| `/context [view]` | [Inspect active context, summaries, and history](#inspecting-and-pinning-context) |
+| `/pin [instruction]` | Pin an instruction or list session pins |
+| `/unpin N` | Remove pin N from active context |
 | `/diff` | Show file changes made by the last turn |
 | `/undo-turn` | Safely undo the last turn's file changes |
 | `/image <path>` | Attach an image to the next prompt (repeatable) |

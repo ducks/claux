@@ -312,6 +312,7 @@ pub fn repair_history(messages: Vec<Message>) -> Vec<Message> {
                 continue; // message was nothing but orphans
             }
             repaired.push(Message {
+                origin: msg.origin,
                 role: msg.role.clone(),
                 content: MessageContent::Blocks(kept),
             });
@@ -352,11 +353,13 @@ pub fn repair_history(messages: Vec<Message>) -> Vec<Message> {
                     }
                 }
                 Message {
+                    origin: msg.origin,
                     role: msg.role,
                     content: MessageContent::Blocks(renamed),
                 }
             }
             content => Message {
+                origin: msg.origin,
                 role: msg.role,
                 content,
             },

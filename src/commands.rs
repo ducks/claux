@@ -67,8 +67,22 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "/context",
         aliases: &[],
-        summary: "Show context use and compaction threshold",
-        arg: None,
+        summary: "Inspect context, summaries, pins, tools and history",
+        arg: Some("view"),
+        tui_only: false,
+    },
+    CommandSpec {
+        name: "/pin",
+        aliases: &[],
+        summary: "Keep a user instruction across compaction",
+        arg: Some("instruction"),
+        tui_only: false,
+    },
+    CommandSpec {
+        name: "/unpin",
+        aliases: &[],
+        summary: "Remove a numbered pin from active context",
+        arg: Some("number"),
         tui_only: false,
     },
     CommandSpec {
@@ -232,6 +246,7 @@ pub fn complete(token: &str, surface: Surface) -> Vec<&'static CommandSpec> {
 pub enum CommandResult {
     /// Print text to the user
     Text(String),
+    Context(String),
     /// Clear the display without changing the conversation context
     Clear,
     /// Exit the REPL
@@ -244,6 +259,8 @@ pub enum AsyncCommand {
     Mcp(String),
     Jobs(String),
     Compact,
+    Pin(String),
+    Unpin(String),
     Auto,
     Diff,
     Verify(String),
@@ -294,7 +311,10 @@ pub fn parse_command(input: &str, surface: Surface) -> Option<CommandResult> {
         "/clear" => Some(CommandResult::Clear),
         "/compact" => Some(CommandResult::Async(AsyncCommand::Compact)),
         "/auto" => Some(CommandResult::Async(AsyncCommand::Auto)),
-        "/context" => Some(CommandResult::Text("__context__".to_string())),
+        "/context" => Some(CommandResult::Context(args.to_owned())),
+        "/pin" if args.is_empty() => Some(CommandResult::Context("pins".into())),
+        "/pin" => Some(CommandResult::Async(AsyncCommand::Pin(args.to_owned()))),
+        "/unpin" => Some(CommandResult::Async(AsyncCommand::Unpin(args.to_owned()))),
         "/voice" => Some(CommandResult::Text(match surface {
             Surface::Tui => "__voice__".to_string(),
             _ => "/voice is only available in the full-screen TUI (claux --tui).".to_string(),
@@ -349,6 +369,8 @@ pub async fn execute_async(cmd: AsyncCommand, engine: &mut Engine) -> Result<Str
     match cmd {
         AsyncCommand::Mcp(args) => engine.manage_mcp(&args).await,
         AsyncCommand::Compact => engine.compact().await,
+        AsyncCommand::Pin(text) => engine.pin(&text),
+        AsyncCommand::Unpin(number) => engine.unpin(&number),
         AsyncCommand::Auto => {
             let (enabled, mode) = engine.toggle_auto_mode();
             if enabled {
@@ -384,10 +406,6 @@ pub async fn execute_async(cmd: AsyncCommand, engine: &mut Engine) -> Result<Str
 /// Show cost info (separate since it only needs read access).
 pub fn format_cost(engine: &Engine) -> String {
     engine.cost.format_summary()
-}
-
-pub fn format_context(engine: &Engine) -> String {
-    engine.context_report()
 }
 
 fn execute_resume(id: Option<String>, engine: &mut Engine) -> Result<String> {
@@ -641,11 +659,17 @@ mod tests {
     }
 
     #[test]
-    fn context_returns_sentinel() {
-        if let Some(CommandResult::Text(text)) = parse_command("/context", Surface::Tui) {
-            assert_eq!(text, "__context__");
-        } else {
-            panic!("expected Text");
+    fn context_commands_on_both_surfaces() {
+        for surface in [Surface::Tui, Surface::Repl] {
+            assert!(
+                matches!(parse_command("/context show 3", surface),Some(CommandResult::Context(arg)) if arg=="show 3")
+            );
+            assert!(
+                matches!(parse_command("/pin Keep API", surface),Some(CommandResult::Async(AsyncCommand::Pin(arg))) if arg=="Keep API")
+            );
+            assert!(
+                matches!(parse_command("/unpin 1", surface),Some(CommandResult::Async(AsyncCommand::Unpin(arg))) if arg=="1")
+            );
         }
     }
 

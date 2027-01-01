@@ -217,6 +217,13 @@ impl ChatApp {
 
         let mut pending = std::collections::HashMap::new();
         for msg in engine.messages() {
+            if msg.origin.is_some() {
+                self.add_message(
+                    "system",
+                    &format!("[{}] {}", msg.source_label(), msg.review_text()),
+                );
+                continue;
+            }
             let blocks = match &msg.content {
                 MessageContent::Text(text) => {
                     if !text.trim().is_empty() {
@@ -907,8 +914,8 @@ async fn run_session(
                     CommandResult::Text(ref text) if text == "__cost__" => {
                         app.add_message("system", &commands::format_cost(engine));
                     }
-                    CommandResult::Text(ref text) if text == "__context__" => {
-                        app.add_message("system", &commands::format_context(engine));
+                    CommandResult::Context(args) => {
+                        app.add_message("system", &engine.inspect_context(&args));
                     }
                     CommandResult::Text(text) => {
                         app.add_message("system", &text);
@@ -1804,7 +1811,7 @@ mod tests {
         assert_eq!(app.scroll, before, "the transcript must not scroll");
 
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/context", "Down moved to the second entry");
+        assert_eq!(app.input, "/context ", "Down moved to the second entry");
     }
 
     #[test]
