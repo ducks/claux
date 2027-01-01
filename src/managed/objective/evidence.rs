@@ -6,9 +6,9 @@ use crate::query::Engine;
 #[serde(deny_unknown_fields)]
 pub(super) struct Check {
     command: String,
-    target: String,
+    pub(super) target: String,
     #[serde(default)]
-    expected_exit: u8,
+    pub(super) expected_exit: u8,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +108,31 @@ fn findings(obj: &Objective, engine: &Engine) -> (Vec<Value>, bool) {
     (rows, complete)
 }
 
+pub(super) fn validate_pass(obj: &Objective, ev: &Value) -> Result<()> {
+    // Older receipts allowed zero-line reads. Their missing_reads list alone
+    // cannot establish that any content reached the verifier.
+    let reads = ev["reads"]
+        .as_array()
+        .context("Missing inspection receipts")?;
+    ensure!(
+        ev["complete_findings"] == true
+            && ev["missing_reads"] == json!([])
+            && reads.len() == obj.files.len() * 2,
+        "Incomplete review"
+    );
+    for (file, pair) in obj.files.iter().zip(reads.as_chunks::<2>().0) {
+        for (artifact, read) in ["baseline", "candidate"].into_iter().zip(pair) {
+            ensure!(
+                read["artifact"] == artifact
+                    && read["file"] == *file
+                    && read["output_bytes"].as_u64().is_some_and(|n| n > 0),
+                "Missing inspection output"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Stage {
     pub(in crate::managed) async fn verify(
         &self,
@@ -125,14 +150,24 @@ impl Stage {
         ensure!(baseline.content_id() == obj.baseline_id, "Baseline changed");
         let (rows, complete) = findings(&obj, engine);
         let mut missing = Vec::new();
+        let mut reads = Vec::new();
         for file in &obj.files {
             for artifact in ["baseline", "candidate"] {
-                if !engine.tool_trace().iter().any(|entry| {
+                if let Some(read) = engine.tool_trace().iter().find(|entry| {
                     entry.name == "Read"
                         && !entry.is_error
+                        && !entry.output.is_empty()
                         && entry.input["file_path"] == *file
                         && entry.input["artifact"] == artifact
                 }) {
+                    reads.push(json!({
+                        "artifact": artifact,
+                        "file": file,
+                        "output_bytes": read.output.len(),
+                        "offset": read.input["offset"],
+                        "limit": read.input["limit"]
+                    }));
+                } else {
                     missing.push(json!({"artifact":artifact,"file":file}));
                 }
             }
@@ -213,7 +248,7 @@ impl Stage {
         Ok(
             json!({"status":state,"spec_id":spec,"candidate":candidate_id,"baseline":obj.baseline_id,
             "session":task.session,"provider":task.binding.provider,"profile":task.binding.profile,
-            "input_id":input,"findings":rows,"complete_findings":complete,"missing_reads":missing,"checks":records}),
+            "input_id":input,"findings":rows,"complete_findings":complete,"reads":reads,"missing_reads":missing,"checks":records}),
         )
     }
 }

@@ -144,8 +144,14 @@ copies the verified bytes of that snapshot into a separate verifier workspace.
 The verifier starts with empty conversation history. Its Read calls must use
 the original relative file_path and an explicit artifact of baseline or
 candidate. The two roots have separate native read policies. All scoped files
-must have a successful Read receipt for both versions. This proves access,
-without certifying comprehension, full-file coverage or factual correctness.
+require nonempty Read results for both versions. A zero-line request cannot
+satisfy inspection. Evidence records the first qualifying Read per file and
+artifact in `verification.evidence.reads`, including the requested offset and
+limit (null when omitted) and the byte count of the returned tool text.
+For images that count describes the tool message, excluding image data.
+These receipts demonstrate access only. They cannot establish full coverage,
+comprehension or correctness. Earlier experimental passes without these
+receipts remain historical and cannot support current acceptance.
 
 For each immutable criterion the verifier may return a TaskReport finding.
 The original wording and scope are joined by Claux. Example finding for the

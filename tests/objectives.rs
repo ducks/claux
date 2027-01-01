@@ -327,6 +327,32 @@ fn changed_candidate_and_blind_review_cannot_pass() {
 }
 
 #[test]
+fn empty_read_cannot_substitute_for_candidate_inspection() {
+    let fx = Fixture::new("before", "grep -q private README.md", true);
+    let id = fx.start();
+    let state = fx.implement(&id, "private");
+    fx.resume(&id, &state);
+    fx.reply(
+        "Read",
+        json!({"file_path":"README.md","artifact":"baseline"}),
+    );
+    fx.reply(
+        "Read",
+        json!({"file_path":"README.md","artifact":"candidate","limit":0}),
+    );
+    fx.findings(json!([finding(1)]));
+    let result = fx.settled(&id);
+    assert_eq!(result["state"], "inconclusive");
+    let evidence = &result["verification"]["evidence"];
+    assert_eq!(
+        evidence["missing_reads"],
+        json!([{"artifact":"candidate","file":"README.md"}])
+    );
+    assert_eq!(evidence["checks"][0]["status"], "not_executed");
+    assert!(!fx.decision(&result, "accept").status.success());
+}
+
+#[test]
 fn failed_implementation_scope_and_cancel_are_terminal() {
     let fx = Fixture::new("before", "false", true);
     let id = fx.start();
@@ -466,6 +492,18 @@ checks=[
     assert_eq!(result["state"], "awaiting_human_review", "{result}");
     let evidence = &result["verification"]["evidence"];
     let checks = evidence["checks"].as_array().unwrap();
+    let reads = evidence["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 4);
+    for (file, pair) in ["README.md", "other"]
+        .into_iter()
+        .zip(reads.as_chunks::<2>().0)
+    {
+        for (artifact, read) in ["baseline", "candidate"].into_iter().zip(pair) {
+            assert_eq!(read["file"], file);
+            assert_eq!(read["artifact"], artifact);
+            assert!(read["output_bytes"].as_u64().unwrap() > 0);
+        }
+    }
     assert_eq!(checks[0]["classification"], "expected_failure");
     assert_eq!(checks[1]["classification"], "expected_success");
     assert_eq!(checks[2]["exit_code"], 0);
@@ -662,6 +700,38 @@ fn drift_in_inputs_outputs_and_checkout_blocks_decisions() {
     )
     .unwrap();
     reject_stale();
+}
+
+#[test]
+fn legacy_pass_without_inspection_receipts_is_historical_only() {
+    use sha2::{Digest, Sha256};
+
+    let fx = Fixture::new("before", "grep -q private README.md", true);
+    let view = fx.ready();
+    let id = view["id"].as_str().unwrap();
+    let dir = path(&view["verification"]["artifacts"]);
+    let mut result: Value =
+        serde_json::from_slice(&fs::read(dir.join("result.json")).unwrap()).unwrap();
+    let input = result["input_id"].as_str().unwrap().to_owned();
+    result["verification"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reads")
+        .unwrap();
+    // Recreate an internally consistent older receipt, including both copies
+    // and the original hash format. A digest mismatch would mask the regression.
+    let bytes = serde_json::to_vec(&result).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    fs::write(dir.join("result.json"), &bytes).unwrap();
+    fs::write(dir.join(format!("result-{input}.json")), &bytes).unwrap();
+    fs::write(dir.join("result-id.json"), json!(digest).to_string()).unwrap();
+
+    let current = fx.call(&["review", id]);
+    assert_eq!(current["verification"]["evidence"]["status"], "passed");
+    assert_eq!(current["state"], "inconclusive");
+    assert_eq!(current["can_accept"], false);
+    assert!(current["evidence_id"].is_null());
+    assert!(!fx.decision(&view, "accept").status.success());
 }
 
 #[test]

@@ -74,6 +74,7 @@ impl Tool for ReadTool {
                 json!("Exact repository-relative path");
             schema["properties"]["artifact"] =
                 json!({"type":"string","enum":["baseline","candidate"]});
+            schema["properties"]["limit"]["minimum"] = json!(1);
             schema["required"] = json!(["file_path", "artifact"]);
         }
         schema
@@ -110,6 +111,7 @@ impl Tool for ReadTool {
                             && !s.contains('\\')),
                 "Use a repository-relative path"
             );
+            anyhow::ensure!(params.limit != Some(0), "Read at least one line for review");
             match artifact.as_deref() {
                 Some("baseline") => {
                     sandbox_policy = Arc::new(SandboxPolicy::workspace_only(base)?);

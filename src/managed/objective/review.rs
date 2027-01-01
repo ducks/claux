@@ -40,10 +40,14 @@ fn proof(dir: &Path, obj: &Objective, spec: &str) -> Result<String> {
     );
     let checks = ev["checks"].as_array().context("Missing check records")?;
     ensure!(checks.len() == obj.checks.len(), "Incomplete checks");
+    if ev["status"] == "passed" {
+        evidence::validate_pass(obj, ev)?;
+    }
     for (index, check) in checks.iter().enumerate() {
         let target = check["target"].as_str().context("Missing target")?;
         ensure!(
-            matches!(target, "baseline" | "candidate")
+            target == obj.checks[index].target
+                && check["expected_exit"] == obj.checks[index].expected_exit
                 && check["content_id"] == authorization[target]
                 && check["id"] == index + 1
                 && check["command"] == obj.acceptance.checks[index],
@@ -51,9 +55,7 @@ fn proof(dir: &Path, obj: &Objective, spec: &str) -> Result<String> {
         );
         if ev["status"] == "passed" {
             ensure!(
-                ev["complete_findings"] == true
-                    && check["status"] == "passed"
-                    && check["exit_code"] == check["expected_exit"],
+                check["status"] == "passed" && check["exit_code"] == check["expected_exit"],
                 "Incomplete review"
             );
         }
