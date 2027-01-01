@@ -1,6 +1,43 @@
-# claux
+# Claux
 
-A terminal-based AI coding assistant written in Rust. Streams responses, executes tools, manages sessions, and stays out of your way.
+**French name, southern twang.**
+
+[Website](https://claux.getmoist.dev/) ·
+[Operator’s Manual](https://claux.getmoist.dev/docs/) ·
+[Architecture](https://claux.getmoist.dev/architecture/) ·
+[Inspection Reports](https://claux.getmoist.dev/evidence/) ·
+[Field Notes](https://claux.getmoist.dev/field-notes/) ·
+[Releases](https://github.com/ducks/claux/releases)
+
+Claux is an open-source coding harness for the terminal, written in Rust.
+Choose a model, review the commands and edits it proposes, and run your own
+tests against the changes. Claux saves conversations and tool results locally
+so you can return to a session later.
+
+## Quick start
+
+With Rust 1.88+ and Cargo installed, try Claux with Anthropic. Set
+`ANTHROPIC_API_KEY` in your environment and run these commands from a
+project directory.
+
+```sh
+cargo install claux
+claux config init --provider anthropic
+claux doctor
+claux --tui
+```
+
+Run `claux` for the line-oriented REPL. For an offline configuration check,
+use `claux doctor --offline`. See [Install](#install) for binaries,
+[First run](#first-run) for other providers and [Auth](#auth) for browser login.
+
+This README tracks `main`. For the commands and shortcuts in a particular
+build, check `claux --version` and open the README at its matching
+[release tag](https://github.com/ducks/claux/tags).
+
+[Usage](#usage) · [Commands](#commands) · [Config](#config) ·
+[Permissions](#permission-modes) · [Verification](#verified-coding-tasks) ·
+[Troubleshooting](#troubleshooting)
 
 ## Features
 
@@ -39,7 +76,13 @@ Background jobs retain the same Bash permissions, sandbox, and timeout (two minu
 
 ## Reviewing an action
 
-Review the full command, proposed file contents, or diff of the supplied edit before approving. Use ↑/↓, PgUp/PgDn, Home and End in the TUI. In the REPL, enter `+` or `-` to page forward or back. Enter alone keeps the prompt open.
+**Version note.** In the [20261228.0.0 TUI](https://github.com/ducks/claux/blob/v20261228.0.0/src/tui/chat.rs#L1473-L1493),
+Enter on an empty permission prompt approves the action. Use `n` or Esc to
+deny it. The separate skip and redirect keys below were added after that release.
+
+On `main`, Enter alone keeps the prompt open. Before approving, review the
+full command, proposed file contents or edit diff. Scroll with ↑/↓, PgUp/PgDn,
+Home and End in the TUI. In the REPL, enter `+` or `-` to page forward or back.
 
 | Choice | TUI | REPL |
 | --- | --- | --- |
@@ -226,11 +269,13 @@ cargo install --path .
 Requires Rust 1.88+. The included `shell.nix` uses the latest stable toolchain,
 matching CI.
 
-Every release publishes a `SHA256SUMS` file and a `<asset>.sha256` next to
-each binary. Verify a download before running it:
+[GitHub Releases](https://github.com/ducks/claux/releases/latest) provides
+Linux and Windows x86-64 binaries and checksums. On macOS, use Cargo.
+To verify a Linux download, run the following in an empty directory.
+Set `tag` to the release you want to install.
 
 ```bash
-tag=v20260908.0.0
+tag=v20261228.0.0
 curl -fsSLO "https://github.com/ducks/claux/releases/download/$tag/claux-linux-x86_64"
 curl -fsSLO "https://github.com/ducks/claux/releases/download/$tag/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
@@ -1249,9 +1294,7 @@ They require no credentials or network and run as a dedicated CI check.
 An ignored paid-provider smoke test and manual workflow are also available;
 see [`evals/README.md`](evals/README.md).
 
-## License
-
-MIT
+## Troubleshooting
 
 ### Runtime diagnostics
 
@@ -1289,37 +1332,13 @@ cooperative budget, entry/result limits, and explicit partial-results notices.
 Grep also bounds file reads. See [filesystem search limits](docs/filesystem-search-limits.md)
 for defaults and filesystem I/O limitations.
 
-## Static product site
+## Website
 
-The six pages under `site/` use Zola (tested with 0.23.6), Python 3 and the
-site Nix shell. From a clean checkout, run `nix-shell site/shell.nix`, then
-`make site-check` for a local build and offline checks. `make site-dev` serves
-a live preview at <http://127.0.0.1:14126/>. Run `cd site && zola check` to
-also check external links. These commands do not deploy.
+[claux.getmoist.dev](https://claux.getmoist.dev/) is a static Zola site.
+See the [site development guide](docs/website.md) for local builds, browser
+checks and GitHub Pages deployment. The CLI builds independently of the site.
 
-Local preview requires the authorized Claux design kit at
-`~/Downloads/Claux-Homepage-Assets.zip` and Soft Serve assets installed in
-`../generalpurpose.design/static` (GPD revision `dd9dafa`). Override these
-locations with `CLAUX_KIT` and `GPD_STATIC`. The manifest pins exact files.
-The fonts are licensed for use on claux.getmoist.dev. Keep the private kit,
-staged webfonts and generated `site/public/` out of Git. The site build includes
-only the webfonts needed for rendering.
+## License
 
-The Claux Pages workflow deploys changes under `site/` or to the workflow
-itself on main. It also supports manual runs on main. The five webfonts are
-base64-encoded GitHub Actions secrets named after their uppercase filenames
-with dots and hyphens replaced by underscores. The build verifies these and
-the tracked production artwork against `site/assets.sha256` before publishing
-to https://claux.getmoist.dev/. No analytics endpoint is configured.
-
-With the built site running on port 14126, use the Moist development tools
-for optional Chromium checks. From the repository root run
-
-```sh
-NODE_PATH="$PWD/../getmoist.dev/node_modules" CHROMIUM="$(command -v chromium)" \
-  PROOFS=/tmp/claux-previews node site/browser.cjs
-```
-
-The browser checks use Playwright 1.65.1 and @axe-core/playwright 4.14.0.
-They exercise navigation, themes, accessibility, clipboard handling and
-responsive layouts. Omit `PROOFS` to skip screenshot output.
+Claux is released under the MIT license. The website’s fonts and artwork
+have separate rights. See the [colophon](https://claux.getmoist.dev/colophon/).
