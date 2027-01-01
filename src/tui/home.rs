@@ -1,7 +1,7 @@
 //! Home screen: session browser and project navigator.
 
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Modifier, Style},
@@ -224,27 +224,27 @@ impl HomeScreen {
 
             if crate::terminal_input::poll(std::time::Duration::from_millis(50))? {
                 if let Event::Key(key) = crate::terminal_input::read_ready()? {
-                    match self.mode.clone() {
-                        Mode::Browse => {
-                            if let Some(action) = self.handle_browse_key(key)? {
-                                return Ok(action);
-                            }
-                        }
-                        Mode::SelectModel => {
-                            self.handle_model_picker_key(key);
-                        }
-                        Mode::NewSession | Mode::NewProject => {
-                            if let Some(action) = self.handle_prompt_key(key)? {
-                                return Ok(action);
-                            }
-                        }
-                        Mode::ConfirmDelete { .. } => {
-                            self.handle_delete_confirmation(key)?;
-                        }
+                    if let Some(action) = self.handle_key(key)? {
+                        return Ok(action);
                     }
                 }
             }
         }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Action>> {
+        // Windows also sends key-up, potentially after the press changed modes.
+        if key.kind == KeyEventKind::Release {
+            return Ok(None);
+        }
+
+        match self.mode {
+            Mode::Browse => return self.handle_browse_key(key),
+            Mode::SelectModel => self.handle_model_picker_key(key),
+            Mode::NewSession | Mode::NewProject => return self.handle_prompt_key(key),
+            Mode::ConfirmDelete { .. } => self.handle_delete_confirmation(key)?,
+        }
+        Ok(None)
     }
 
     fn handle_browse_key(&mut self, key: KeyEvent) -> Result<Option<Action>> {
@@ -824,6 +824,54 @@ display_name = "Kimi K3"
 
     fn key(character: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)
+    }
+
+    fn tap(screen: &mut HomeScreen, code: KeyCode) {
+        for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+            let event = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            assert!(screen.handle_key(event).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn model_picker_moves_once_per_tap_and_allows_repeats() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Db::open(&temp.path().join("test.db")).unwrap();
+        let mut screen = HomeScreen::new(db, Theme::dark(), models(&["a", "b", "c"]));
+        tap(&mut screen, KeyCode::Char('n'));
+        for (down, up) in [
+            (KeyCode::Down, KeyCode::Up),
+            (KeyCode::Char('j'), KeyCode::Char('k')),
+        ] {
+            tap(&mut screen, down);
+            assert_eq!(screen.model_cursor, 1);
+            screen
+                .handle_key(KeyEvent::new_with_kind(
+                    down,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                ))
+                .unwrap();
+            assert_eq!(screen.model_cursor, 2);
+            tap(&mut screen, up);
+            assert_eq!(screen.model_cursor, 1);
+            tap(&mut screen, up);
+            assert_eq!(screen.model_cursor, 0);
+        }
+    }
+
+    #[test]
+    fn releases_do_not_type_or_submit_after_mode_changes() {
+        let (mut screen, _temp) = screen_with_session();
+        tap(&mut screen, KeyCode::Char('n'));
+        tap(&mut screen, KeyCode::Char('/'));
+        assert!(screen.input.is_empty());
+        tap(&mut screen, KeyCode::Char('m'));
+        assert_eq!(screen.input, "m");
+        tap(&mut screen, KeyCode::Enter);
+        assert_eq!(screen.mode, Mode::NewSession);
+        tap(&mut screen, KeyCode::Char('x'));
+        assert_eq!(screen.input, "x");
     }
 
     #[test]
