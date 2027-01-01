@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 const PAGE: usize = 3200;
 const ROWS: usize = 10;
-const HELP: &str = "/context messages [page] · /context show N [page]\n/context summary · /context pins · /context system · /context harness · /context tools\n/context archive [page] · /context archived N [page]";
+const HELP: &str = "/context messages [page] · /context show N [page]\n/context summary · /context pins · /context system · /context harness · /context tools\n/context archive [page] · /context archived N [page] · /context find TEXT\n/context tools mcp [page]";
 
 impl Message {
     /// Never dump transport data, raw images or hidden reasoning into the terminal.
@@ -171,8 +171,16 @@ impl Engine {
                     .unwrap_or_else(|| "No per-round additions recorded.".into()),
                 page(rest)?,
             ),
+            ["find", "before", id, terms @ ..] => self.find_text(&terms.join(" "), Some(id)),
+            ["find", terms @ ..] => self.find_text(&terms.join(" "), None),
+            ["tools", "mcp", rest @ ..] => detail(
+                "MCP schema visibility",
+                "tools mcp",
+                self.tools.catalog_status(),
+                page(rest)?,
+            ),
             ["tools", rest @ ..] => detail(
-                "Registered tool definitions",
+                "Provider-visible definitions · /context tools mcp for catalog",
                 "tools",
                 serde_json::to_string_pretty(&self.tools.definitions())?,
                 page(rest)?,

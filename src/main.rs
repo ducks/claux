@@ -669,6 +669,12 @@ async fn build_engine(
     }
 
     let permission_checker = permission_policy.checker();
+    let discovery = config
+        .model_profiles
+        .get(&resolved.binding.profile)
+        .and_then(|profile| profile.tool_discovery)
+        .unwrap_or(config.tool_discovery);
+    tool_registry.configure_discovery(discovery, &permission_checker);
     let mut engine = query::Engine::new(provider, tool_registry, permission_checker, model);
     engine.chat_settings().trusted = config.is_project_trusted();
     engine.set_model_binding(resolved.binding.clone());

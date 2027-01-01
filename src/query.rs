@@ -1,5 +1,6 @@
 pub(crate) mod goal;
 mod inspector;
+pub(crate) mod recall;
 mod tool_markup;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -741,12 +742,28 @@ impl Engine {
 
     fn refresh_mcp_context(&mut self, changed: bool) {
         if changed {
-            self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
-            self.last_request_usage = None;
-            // A Responses cursor may describe the old tool schema. Resend history.
-            self.provider.reset_session();
             self.permissions.reset_session();
+            self.tools.rebuild_catalog(&self.permissions);
+            self.schemas_changed();
         }
+    }
+
+    fn schemas_changed(&mut self) {
+        self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
+        self.last_request_usage = None;
+        self.provider.reset_session();
+    }
+
+    fn sync_recall(&mut self, messages: &[Message]) {
+        let enabled = messages
+            .iter()
+            .any(|m| matches!(m.origin, Some(Origin::Summary { .. })))
+            && !matches!(
+                self.permissions
+                    .check("Recall", &serde_json::Value::Null, true),
+                PermissionResult::Deny(_)
+            );
+        self.tools.set_recall(enabled);
     }
 
     pub(crate) fn tool_summary(&self, name: &str, input: &serde_json::Value) -> String {
@@ -760,6 +777,8 @@ impl Engine {
     /// Toggle session-local auto permissions and return the resulting mode.
     pub fn toggle_auto_mode(&mut self) -> (bool, crate::permissions::PermissionMode) {
         let enabled = self.permissions.toggle_auto();
+        self.tools.rebuild_catalog(&self.permissions);
+        self.schemas_changed();
         (enabled, self.permissions.mode())
     }
 
@@ -839,11 +858,10 @@ impl Engine {
         self.verification.reset();
         self.provider.reset_session();
         self.permissions.reset_session();
-        let had_artifacts = self.tools.artifacts.is_some();
         self.tools.reset_session();
-        if had_artifacts {
-            self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
-        }
+        self.tools.reset_discovery(&self.permissions);
+        self.sync_recall(&messages);
+        self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
         self.pending_images.clear();
         self.cost.reset_usage();
         self.steering
@@ -1385,6 +1403,8 @@ impl Engine {
         for m in &mut messages {
             crate::secrets::current().message(m);
         }
+        self.sync_recall(&messages);
+        self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
         self.messages = messages;
         self.reset_context_baseline();
     }
@@ -1755,12 +1775,7 @@ impl Engine {
                 return Ok(());
             }
 
-            let mut tool_defs = self.tools.definitions();
             let secrets = crate::secrets::current();
-            for tool in &mut tool_defs {
-                secrets.scrub(&mut tool.description);
-                secrets.json(&mut tool.input_schema);
-            }
             if rounds >= self.max_rounds {
                 let failure = ApiFailure::other(format!(
                     "Turn stopped at the configured limit of {} model rounds",
@@ -1827,6 +1842,12 @@ impl Engine {
                     return Ok(());
                 }
                 Err(error) => return Err(error),
+            }
+            // Compaction can make Recall available on this very request.
+            let mut tool_defs = self.tools.definitions();
+            for tool in &mut tool_defs {
+                secrets.scrub(&mut tool.description);
+                secrets.json(&mut tool.input_schema);
             }
             let model_started_after_ms = self.trace_offset_ms();
             let model_started = Instant::now();
@@ -2591,11 +2612,16 @@ impl Engine {
                 }
             };
 
-            if is_read_only && matches!(perm, PermissionResult::Allow) {
+            // Context tools run serially because search activates schemas.
+            if is_read_only
+                && !self.tools.is_context_tool(name)
+                && matches!(perm, PermissionResult::Allow)
+            {
                 let mut end = idx + 1;
                 while end < tool_uses.len() && end - idx < MAX_PARALLEL_TOOLS {
                     let (_, next_name, next_input) = &tool_uses[end];
                     if self.permissions.was_declined(next_name, next_input)
+                        || self.tools.is_context_tool(next_name)
                         || !self.tools.is_read_only(next_name)
                         || cancel.is_cancelled()
                         || self.steering_pending()
@@ -2912,7 +2938,9 @@ impl Engine {
         tx: &mpsc::Sender<StreamEvent>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> crate::tools::ToolOutput {
-        if name != "McpManage" || !self.tools.has_mcp_management() {
+        if !self.tools.is_context_tool(name)
+            && (name != "McpManage" || !self.tools.has_mcp_management())
+        {
             return self
                 .execute_tool_reporting(index, name, input, tx, cancel)
                 .await;
@@ -2921,11 +2949,21 @@ impl Engine {
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!(Self::INTERRUPTED_BY_USER)),
-            result = self.tools.manage_mcp_from_model(input.clone()) => result,
+            result = async {
+                match name {
+                    "ToolSearch" => self.tools.discover(input.clone()),
+                    "Recall" => self.recall(input.clone()).map(|text|(text,false)),
+                    _ => self.tools.manage_mcp_from_model(input.clone()).await,
+                }
+            } => result,
         };
         let mut output = match result {
             Ok((content, changed)) => {
-                self.refresh_mcp_context(changed);
+                if changed && name == "ToolSearch" {
+                    self.schemas_changed();
+                } else {
+                    self.refresh_mcp_context(changed);
+                }
                 crate::tools::ToolOutput {
                     images: Vec::new(),
                     content,
@@ -2935,7 +2973,7 @@ impl Engine {
             }
             Err(error) => crate::tools::ToolOutput {
                 images: Vec::new(),
-                content: format!("McpManage failed: {error}"),
+                content: format!("{name} failed: {error}"),
                 is_error: true,
                 sub_agent: None,
             },
@@ -6127,6 +6165,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recall_is_scoped_to_committed_history_after_compaction() {
+        let mut engine = Engine::for_tests(
+            Box::new(RecordingSummaryProvider {
+                resets: Arc::new(AtomicUsize::new(0)),
+                requests: Arc::new(Mutex::new(Vec::new())),
+                summary: "compressed".into(),
+            }),
+            SteeringQueue::default(),
+            PermissionMode::Default,
+        );
+        engine.append_message(Message::user("original branch alpha"));
+        let id = engine.archive[0].id.clone();
+        engine.append_message(Message::assistant_text("I will use alpha"));
+        engine.append_message(Message::user("Correction: use BETA"));
+        assert!(!engine.tools.is_context_tool("Recall"));
+        assert!(engine.inspect_context("find beta").contains("Correction"));
+        for _ in 0..2 {
+            engine.append_message(Message::assistant_text(&"work ".repeat(3000)));
+            engine.compact().await.unwrap();
+            assert!(engine
+                .tools
+                .definitions()
+                .iter()
+                .any(|d| d.name == "Recall"));
+        }
+        let archive = engine.archive.clone();
+        engine.set_messages(engine.messages.clone());
+        engine.set_archive(archive);
+        let (tx, _rx) = mpsc::channel(16);
+        let (blocks, _) = engine
+            .execute_tool_batch(
+                &[("c".into(), "Recall".into(), serde_json::json!({"id":id}))],
+                &tx,
+                true,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(&blocks[0],ContentBlock::ToolResult{content,is_error:None,..} if content.contains("Correction: use BETA") && content.contains("original branch alpha"))
+        );
+        engine.set_messages(vec![Message::user("different session")]);
+        assert!(!engine.tools.is_context_tool("Recall"));
+        assert!(engine.recall(serde_json::json!({"id":id})).is_err());
+    }
+
+    #[test]
+    fn recall_limits_projection_and_pages_by_stable_reference() {
+        use serde_json::json;
+        let mut engine = Engine::for_tests(
+            Box::new(MockProvider),
+            SteeringQueue::default(),
+            PermissionMode::Default,
+        );
+        engine.append_message(Message::assistant_blocks(vec![
+            ContentBlock::Reasoning {
+                text: Some("private reasoning".into()),
+                details: vec![],
+            },
+            ContentBlock::ToolUse {
+                id: "x".into(),
+                name: "Read".into(),
+                input: json!({"file_path":"private input"}),
+            },
+        ]));
+        engine.append_message(Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_use_id: "x".into(),
+            content: "private result".into(),
+            is_error: None,
+            images: vec![],
+        }]));
+        engine.append_message(Message::user("private instruction").attributed(Origin::Harness));
+        for i in 0..7 {
+            engine.append_message(Message::user(&format!("topic {i}")));
+        }
+        let first = engine.find_text("Topic", None).unwrap();
+        assert!(first.contains("topic 6") && !first.contains("topic 1"));
+        let cursor = engine.archive[5].id.clone();
+        assert!(first.contains(&cursor));
+        engine.append_message(Message::user("topic 7"));
+        let next = engine.find_text("topic", Some(&cursor)).unwrap();
+        assert!(next.contains("topic 1") && !next.contains("topic 2"));
+        assert!(!engine
+            .find_text("private", None)
+            .unwrap()
+            .contains("private"));
+        assert!(engine.recall(json!({"id":engine.archive[1].id})).is_err());
+        assert!(engine
+            .recall(json!({"query":"topic","session":"other"}))
+            .is_err());
+        engine.append_message(Message::user(&"界".repeat(3000)));
+        let key = &engine.archive.last().unwrap().id;
+        assert!(engine.recall(json!({"id":key,"offset":1})).is_err());
+        assert!(engine
+            .recall(json!({"id":key}))
+            .unwrap()
+            .contains("Next offset 4095"));
+    }
+
+    #[tokio::test]
     async fn artifact_fork_and_edit_preserve_parent_and_tool_pairing() {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&dir.path().join("test.db")).unwrap();
@@ -6197,6 +6334,19 @@ mod tests {
         );
         assert_eq!(db.get_archive(&edited).unwrap().len(), 1);
         assert!(db.artifact(&edited, &key).is_err());
+        let mut child = Engine::for_tests(
+            Box::new(MockProvider),
+            SteeringQueue::default(),
+            PermissionMode::Default,
+        );
+        child.set_messages(db.get_messages(&edited).unwrap());
+        child.set_archive(db.get_archive(&edited).unwrap());
+        assert!(child
+            .inspect_context("find later answer")
+            .contains("No matches"));
+        assert!(child
+            .inspect_context("find corrected")
+            .contains("corrected question"));
         assert_eq!(db.get_messages("original").unwrap().len(), 4);
         assert_eq!(
             db.get_archive("original").unwrap()[0].message.review_text(),

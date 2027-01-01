@@ -758,12 +758,37 @@ In the REPL or TUI, run `/context` for token estimates, headroom, active and arc
 | `/context summary` | Current automatic or manual handoff, including how many messages were summarized and retained |
 | `/context archive` · `/context archived 3` | Original saved events, including messages that left active context |
 | `/context system` · `/context harness` | Base system prompt and the temporary instructions added to the most recent chat request in this run |
-| `/context tools` | Registered tool descriptions and input schemas |
+| `/context tools` | Tool definitions currently visible to the provider |
+| `/context tools mcp` | Active and deferred MCP names, with optional page number |
+| `/context find TEXT` | Search original user and model text in this session |
 | `/context pins` | Numbered instructions kept across compaction |
 
 Append a page number to a view, for example `/context show 3 2`. The inspector labels user input, model replies, tool results, and Claux-generated messages separately. Older sessions without source metadata fall back to provider roles and content types. Images and private provider reasoning appear as placeholders. The views can contain sensitive project text or tool output.
 
 Use `/pin Preserve the public API` to keep an instruction at the front of the session as a user message. Pins count toward the context budget and stay outside the summarizer. Each session allows up to 16 pins of up to 4,096 bytes each, together limited to 4,096 estimated tokens or one eighth of the model window, whichever is smaller. Use `/pin` to list them and `/unpin 1` to remove the first one. Removing a pin leaves its original archive entry and any later references intact.
+
+### Deferred MCP discovery
+
+Claux connects configured servers as usual. With `tool_discovery = "auto"` (default), Claux sends small MCP catalogs directly. Above 24 eligible tools or 32 KiB of combined names, descriptions and JSON input schemas, it initially sends a `ToolSearch` definition in their place. Native tools stay available. This can save input tokens while adding a model round for the first lookup.
+
+Set `tool_discovery` at the top of the global configuration or under a named model profile. A profile setting takes precedence. Choose `"eager"` for providers that need a fixed tool list or `"deferred"` to search even a small catalog.
+
+```toml
+tool_discovery = "auto"
+
+[model_profiles.local]
+provider = "local"
+model = "example"
+tool_discovery = "eager"
+```
+
+Search ranks names and descriptions locally. An exact exposed name selects just that tool. Each page activates up to five schemas for the next request. Claux keeps up to 16 recently selected schemas and clears the selection on session reload. Unloading an MCP server removes its tools. Discovery changes what is advertised. Every call still goes through permission checks, including direct calls by name. Unconditionally denied tools are excluded. If policy denies `ToolSearch`, eligible MCP schemas stay eager.
+
+### Conversation recall
+
+Use `/context find violet` to search the current session's original user and model text before or after compaction. Open hit #3 with `/context archived 3`. To search older events, use `/context find before ID violet` with the reference printed after the results. Search matches literal text ignoring ASCII case, newest first, with up to five hits per page. Each scan stops after 2,000 events or about 4 MiB and considers the first 256 KiB of each message.
+
+After a successful compaction, Claux makes the read-only `Recall` tool available to the model. Restricted background workers keep their fixed allowlist. It can search by `query` or request a passage by stable `id` and optional byte `offset`. Passages show neighboring messages so the model can check later corrections. Recall omits harness instructions, mixed verification prompts, reasoning, images, tool arguments and results. It cannot select another session or retrieve a fork's discarded turns. A configured deny rule for `Recall` disables model access.
 
 ### Saved tool results
 
