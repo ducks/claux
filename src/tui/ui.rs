@@ -56,14 +56,10 @@ pub(super) fn draw_chat_at(f: &mut Frame, app: &mut ChatApp, now: std::time::Ins
         let desired = (view.rows.len() + 4).min(u16::MAX as usize) as u16;
         desired.min((f.area().height / 3 * 2).max(5))
     } else {
-        let text = editor_text(app);
+        let text = app.composer.text();
         let inner_width = f.area().width.saturating_sub(2).max(1) as usize;
-        let cursor = if app.mode == Mode::Input {
-            app.cursor
-        } else {
-            super::input::char_count(&text)
-        };
-        let rows = super::input::visual_layout(&text, cursor, inner_width)
+        let cursor = app.composer.cursor();
+        let rows = super::input::visual_layout(text, cursor, inner_width)
             .lines
             .len() as u16;
         let max_height = (f.area().height / 2).max(3);
@@ -443,7 +439,7 @@ fn history_lines(app: &ChatApp) -> Vec<Line<'static>> {
 /// Nothing is drawn when no completion is active, so this is a no-op on the
 /// overwhelming majority of frames.
 fn draw_completion_popup(f: &mut Frame, app: &mut ChatApp, input_area: ratatui::layout::Rect) {
-    let Some(active) = app.completion.active(&app.input, app.cursor) else {
+    let Some(active) = app.composer.active_completion() else {
         return;
     };
 
@@ -605,25 +601,24 @@ fn draw_input_and_status(
         );
         return;
     } else {
-        let input_text = editor_text(app);
+        let input_text = app.composer.text();
         let inner_width = chunks[2].width.saturating_sub(2).max(1) as usize;
-        let cursor = if app.mode == Mode::Input {
-            app.cursor
-        } else {
-            super::input::char_count(&input_text)
-        };
-        let layout = super::input::visual_layout(&input_text, cursor, inner_width);
+        let cursor = app.composer.cursor();
+        let layout = super::input::visual_layout(input_text, cursor, inner_width);
         let visible_rows = chunks[2].height.saturating_sub(2).max(1) as usize;
-        let vertical_scroll = if app.mode == Mode::Input {
-            layout.cursor_row.saturating_sub(visible_rows - 1)
+        let vertical_scroll = layout.cursor_row.saturating_sub(visible_rows - 1);
+        // Keep the hint out of draft measurement and cursor positioning.
+        let input_lines: Vec<Line> = if app.mode == Mode::Streaming && input_text.is_empty() {
+            vec![Line::from(
+                "... (type to steer, Enter to queue, Ctrl+C to interrupt)",
+            )]
         } else {
-            layout.lines.len().saturating_sub(visible_rows)
+            layout
+                .lines
+                .iter()
+                .map(|line| Line::from(line.as_str()))
+                .collect()
         };
-        let input_lines: Vec<Line> = layout
-            .lines
-            .iter()
-            .map(|line| Line::from(line.as_str()))
-            .collect();
 
         let input_widget = Paragraph::new(input_lines)
             .style(Style::default().fg(app.theme.fg))
@@ -645,7 +640,7 @@ fn draw_input_and_status(
             .scroll((vertical_scroll as u16, 0));
         f.render_widget(input_widget, chunks[2]);
 
-        if app.mode == Mode::Input {
+        if !app.show_jobs && !app.show_tasks {
             draw_completion_popup(f, app, chunks[2]);
 
             let cursor_y = layout.cursor_row.saturating_sub(vertical_scroll);
@@ -895,6 +890,9 @@ fn draw_jobs(f: &mut Frame, app: &ChatApp) {
 }
 
 fn activity_title(app: &ChatApp, now: std::time::Instant) -> String {
+    if app.waiting_command() {
+        return " Press Enter after the reply to run a command ".into();
+    }
     let Some(activity) = &app.activity else {
         return " > ".to_string();
     };
@@ -914,19 +912,6 @@ fn activity_title(app: &ChatApp, now: std::time::Instant) -> String {
         elapsed.as_secs(),
         silence
     )
-}
-
-fn editor_text(app: &ChatApp) -> String {
-    if app.mode == Mode::Streaming {
-        let steer = app.steer_buf.lock().expect("steer buffer poisoned");
-        if steer.is_empty() {
-            "... (type to steer, Enter to queue, Ctrl+C to interrupt)".to_string()
-        } else {
-            steer.clone()
-        }
-    } else {
-        app.input.clone()
-    }
 }
 
 #[cfg(test)]

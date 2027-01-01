@@ -7,6 +7,7 @@ A terminal-based AI coding assistant written in Rust. Streams responses, execute
 - **Streaming chat** with tool execution (Read, Write, Edit, Glob, Grep, Bash, WebFetch, Agent)
 - **Image input** — attach PNG, JPEG, GIF, or WebP files in the TUI/REPL or one-shot mode
 - **Interactive permissions** — [review the full action](#reviewing-an-action), approve once, remember a grant, stop, skip, or redirect the model.
+- **Continuous chat input** — keep editing the same draft while Claux responds. Your text and cursor stay in place when the reply finishes or you interrupt it. Slash commands stay local until you press Enter while idle.
 - **Mid-turn steering** — type while claux is running tools and press Enter; the running tool is cancelled, remaining queued tools are skipped, and your message reaches the model immediately
 - **Interrupt anywhere** — Ctrl+C during a turn cancels it cleanly (in-flight tool calls are paired with interrupted results, so the conversation stays valid); press Ctrl+C twice within 2s to quit the app (Ctrl+D still exits immediately)
 - **Session persistence** — SQLite-backed with search; full transcripts including tool calls and results, so `/resume` and `--resume` restore exactly what the model saw. Histories from older versions are repaired on load

@@ -6,6 +6,7 @@
 
 pub mod chat;
 pub mod completion;
+mod composer;
 pub mod home;
 pub(crate) mod input;
 pub mod markdown;

@@ -5,7 +5,6 @@
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
-use std::sync::{Arc, Mutex};
 
 use crate::commands::{self, CommandResult};
 use crate::config::ResolvedModel;
@@ -119,11 +118,7 @@ pub struct ChatApp {
     pub expand_tool_output: bool,
     pub activity: Option<Activity>,
     pub messages: Vec<ChatMessage>,
-    pub input: String,
-    pub cursor: usize,
-    /// Slash-command completion. Holds only the selection and any Esc
-    /// dismissal; the candidate list is derived from `input` each frame.
-    pub completion: super::completion::CompletionState,
+    pub(super) composer: super::composer::Composer,
     pub scroll: usize,
     pub manual_scroll: bool,
     pub mode: Mode,
@@ -137,10 +132,6 @@ pub struct ChatApp {
     pub total_lines: usize,
     pub thinking: bool,
     pub theme: Theme,
-    /// Text being typed while a turn runs, before Enter queues it as a
-    /// steering message. Behind Arc<Mutex> because the during-tool key
-    /// watcher runs on a separate task.
-    pub steer_buf: Arc<Mutex<String>>,
     /// Double-press state for Ctrl+C so one stray press can't kill the app.
     pub ctrl_c: crate::utils::CtrlCArm,
     /// Bumped whenever `messages` changes; keys the rendered-line cache in
@@ -177,9 +168,7 @@ impl ChatApp {
             expand_tool_output: false,
             activity: None,
             messages: Vec::new(),
-            input: String::new(),
-            cursor: 0,
-            completion: Default::default(),
+            composer: Default::default(),
             scroll: 0,
             manual_scroll: false,
             mode: Mode::Input,
@@ -193,7 +182,6 @@ impl ChatApp {
             total_lines: 0,
             thinking: false,
             theme,
-            steer_buf: Arc::new(Mutex::new(String::new())),
             ctrl_c: crate::utils::CtrlCArm::default(),
             messages_rev: 0,
             history_cache: None,
@@ -596,27 +584,18 @@ impl ChatApp {
         self.messages_rev += 1;
     }
 
-    /// Whether the completion menu is currently showing.
-    ///
-    /// The event loop needs this because it routes Enter to submission before
-    /// `handle_key` ever sees it; without asking, a bare `/` would be sent to
-    /// the model instead of accepting the highlighted command.
-    pub fn completion_is_open(&mut self) -> bool {
-        self.completion.active(&self.input, self.cursor).is_some()
+    pub fn waiting_command(&self) -> bool {
+        self.mode == Mode::Streaming && self.composer.text().trim_start().starts_with('/')
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        match self.mode {
-            Mode::Input => self.handle_input_key(key),
-            Mode::Permission | Mode::Streaming => {}
+    fn handle_key(&mut self, key: KeyEvent) -> Option<String> {
+        if self.mode == Mode::Permission || key.kind == event::KeyEventKind::Release {
+            return None;
         }
-    }
-
-    fn handle_input_key(&mut self, key: KeyEvent) {
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o') {
             self.expand_tool_output = !self.expand_tool_output;
             self.messages_rev += 1;
-            return;
+            return None;
         }
         // Any key other than Ctrl+C stands down a pending exit confirmation.
         let is_ctrl_c = key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c');
@@ -625,71 +604,20 @@ impl ChatApp {
             self.status = format!("{} | /help for commands", self.model);
         }
 
-        // While the completion menu is showing it claims a few keys that
-        // otherwise scroll or submit. Everything else falls through to normal
-        // editing, so typing is never trapped in a "completion mode".
-        if let Some(active) = self.completion.active(&self.input, self.cursor) {
-            match (key.modifiers, key.code) {
-                (_, KeyCode::Up) => {
-                    self.completion.move_selection(-1, active.matches.len());
-                    return;
-                }
-                (_, KeyCode::Down) => {
-                    self.completion.move_selection(1, active.matches.len());
-                    return;
-                }
-                (_, KeyCode::Tab) | (_, KeyCode::Enter) => {
-                    let (input, cursor) =
-                        super::completion::apply(&self.input, self.cursor, active.selected_spec());
-                    self.input = input;
-                    self.cursor = cursor;
-                    self.completion.reset();
-                    return;
-                }
-                (_, KeyCode::Esc) => {
-                    self.completion.dismiss(&active.token);
-                    return;
-                }
-                _ => {}
-            }
+        if self.composer.handle_key(key) {
+            return None;
         }
-
         match (key.modifiers, key.code) {
-            (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
+            (_, KeyCode::Enter) if !self.waiting_command() => return self.composer.take(),
+            (KeyModifiers::CONTROL, KeyCode::Char('c')) if self.mode == Mode::Input => {
                 if self.ctrl_c.press() {
                     self.should_exit = true;
                 } else {
                     self.status = "Press Ctrl+C again to exit".to_string();
                 }
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
+            (KeyModifiers::CONTROL, KeyCode::Char('d')) if self.mode == Mode::Input => {
                 self.should_exit = true;
-            }
-            (_, KeyCode::Enter) => {
-                // Submit handled by caller
-            }
-            (_, KeyCode::Backspace) if self.cursor > 0 => {
-                super::input::backspace(&mut self.input, &mut self.cursor);
-            }
-            (_, KeyCode::Delete) if self.cursor < super::input::char_count(&self.input) => {
-                super::input::delete(&mut self.input, self.cursor);
-            }
-            (_, KeyCode::Left) if self.cursor > 0 => {
-                self.cursor -= 1;
-            }
-            (_, KeyCode::Right) if self.cursor < super::input::char_count(&self.input) => {
-                self.cursor += 1;
-            }
-            (_, KeyCode::Home) | (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
-                self.cursor = 0;
-            }
-            (_, KeyCode::End) | (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
-                self.cursor = super::input::char_count(&self.input);
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
-                self.input.clear();
-                self.cursor = 0;
-                self.completion.reset();
             }
             (_, KeyCode::Up) => {
                 self.scroll = self.scroll.saturating_add(3);
@@ -701,27 +629,13 @@ impl ChatApp {
                     self.manual_scroll = false;
                 }
             }
-            (_, KeyCode::Char(c)) => {
-                super::input::insert(&mut self.input, &mut self.cursor, c);
-            }
             _ => {}
         }
+        None
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        let normalized = normalize_paste(text);
-        super::input::insert_text(&mut self.input, &mut self.cursor, &normalized);
-    }
-
-    pub fn take_input(&mut self) -> Option<String> {
-        if self.input.trim().is_empty() {
-            return None;
-        }
-        let input = self.input.clone();
-        self.input.clear();
-        self.cursor = 0;
-        self.completion.reset();
-        Some(input)
+        self.composer.insert(&normalize_paste(text));
     }
 }
 
@@ -1135,11 +1049,7 @@ async fn run_session(
                                     if voice.auto_submit {
                                         pending_submit = Some(text);
                                     } else {
-                                        super::input::insert_text(
-                                            &mut app.input,
-                                            &mut app.cursor,
-                                            &text,
-                                        );
+                                        app.composer.insert(&text);
                                         app.status =
                                             "Transcript ready: edit, then Enter".to_string();
                                     }
@@ -1171,18 +1081,8 @@ async fn run_session(
                         needs_redraw = true;
                         continue;
                     }
-                    // Enter submits, unless the completion menu has claimed it to
-                    // accept the highlighted command. Ask the app rather than
-                    // deciding here: the caller cannot see the menu state.
-                    if key.code == KeyCode::Enter
-                        && app.mode == Mode::Input
-                        && !app.completion_is_open()
-                    {
-                        if let Some(input) = app.take_input() {
-                            pending_submit = Some(input);
-                        }
-                    } else {
-                        app.handle_key(key);
+                    if let Some(input) = app.handle_key(key) {
+                        pending_submit = Some(input);
                     }
                     needs_redraw = true;
                 }
@@ -1254,11 +1154,18 @@ async fn speak_reply<B: ratatui::backend::Backend>(
                 break;
             }
         }
-        if let Some(Event::Key(key)) = keys.poll_event()? {
-            if key.kind != event::KeyEventKind::Release {
+        match keys.poll_event()? {
+            Some(Event::Key(key)) if key.kind != event::KeyEventKind::Release => {
+                app.composer.handle_key(key);
                 speaking.interrupt();
                 break;
             }
+            Some(Event::Paste(text)) => {
+                app.handle_paste(&text);
+                speaking.interrupt();
+                break;
+            }
+            _ => {}
         }
         terminal.draw(|f| ui::draw_chat(f, app))?;
         tick.tick().await;
@@ -1285,7 +1192,6 @@ async fn drive_streaming<B: ratatui::backend::Backend>(
     crate::diagnostics::phase(crate::diagnostics::Phase::Turn);
     app.set_activity("Waiting for model response");
     let steering = engine.steering_queue();
-    let steer_buf = app.steer_buf.clone();
     let jobs = engine.jobs();
     let cancel = shutdown.child_token();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(256);
@@ -1440,13 +1346,13 @@ async fn drive_streaming<B: ratatui::backend::Backend>(
                     app.refresh_tasks();
                     let event = keys.poll_event()?;
                     let handled = match &event { Some(Event::Key(key)) => app.task_key(*key) || app.job_key(*key, &jobs), _ => app.show_jobs || app.show_tasks };
-                    if !handled && poll_stream_key(&mut SingleEvent(event), &steer_buf, &steering)? {
+                    if !handled && event.is_some_and(|e| handle_stream_event(app, e, &steering)) {
                         cancel.cancel();
                         app.set_activity("Interrupting");
                     }
                     // The tick is the only draw during streaming: it
                     // coalesces all chunks since the last frame, animates
-                    // the spinner, and keeps the steering buffer visible.
+                    // the spinner, and keeps the draft visible.
                     terminal.draw(|f| ui::draw_chat(f, app))?;
                 }
             }
@@ -1562,13 +1468,6 @@ pub trait KeySource {
     fn poll_event(&mut self) -> Result<Option<Event>>;
 }
 
-struct SingleEvent(Option<Event>);
-impl KeySource for SingleEvent {
-    fn poll_event(&mut self) -> Result<Option<Event>> {
-        Ok(self.0.take())
-    }
-}
-
 /// Reads keys from the real terminal without blocking.
 pub struct CrosstermKeys;
 
@@ -1581,53 +1480,24 @@ impl KeySource for CrosstermKeys {
     }
 }
 
-/// Non-blocking key poll while a turn is running. Ctrl+C cancels (returns
-/// true). Everything else builds the steering buffer: printable characters
-/// append, Backspace deletes, and Enter moves the buffer into the engine's
-/// steering queue, which the turn loop drains before its next API call.
-fn poll_stream_key(
-    keys: &mut dyn KeySource,
-    steer_buf: &Arc<Mutex<String>>,
-    steering: &SteeringQueue,
-) -> Result<bool> {
-    {
-        let input = keys.poll_event()?;
-        if let Some(Event::Paste(text)) = &input {
-            steer_buf
-                .lock()
-                .expect("steer buffer poisoned")
-                .push_str(&normalize_paste(text));
-        }
-        if let Some(Event::Key(key)) = input {
-            if key.kind == event::KeyEventKind::Release {
-                return Ok(false);
+/// Route explicit submissions to the running turn. Ctrl+C interrupts it.
+fn handle_stream_event(app: &mut ChatApp, event: Event, steering: &SteeringQueue) -> bool {
+    match event {
+        Event::Paste(text) => app.handle_paste(&text),
+        Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+                return true;
             }
-            match (key.modifiers, key.code) {
-                (KeyModifiers::CONTROL, KeyCode::Char('c')) => return Ok(true),
-                (_, KeyCode::Enter) => {
-                    let text = {
-                        let mut buf = steer_buf.lock().expect("steer buffer poisoned");
-                        std::mem::take(&mut *buf)
-                    };
-                    let text = text.trim().to_string();
-                    if !text.is_empty() {
-                        steering
-                            .lock()
-                            .expect("steering queue poisoned")
-                            .push_back(text);
-                    }
-                }
-                (_, KeyCode::Backspace) => {
-                    steer_buf.lock().expect("steer buffer poisoned").pop();
-                }
-                (m, KeyCode::Char(c)) if m.is_empty() || m == KeyModifiers::SHIFT => {
-                    steer_buf.lock().expect("steer buffer poisoned").push(c);
-                }
-                _ => {}
+            if let Some(text) = app.handle_key(key) {
+                steering
+                    .lock()
+                    .expect("steering queue poisoned")
+                    .push_back(text.trim().to_owned());
             }
         }
+        _ => {}
     }
-    Ok(false)
+    false
 }
 
 fn normalize_paste(text: &str) -> String {
@@ -1690,12 +1560,12 @@ mod tests {
         assert!(output.starts_with("[earlier output omitted]"));
         assert!(output.ends_with("final"));
         assert!(!output.contains('\x1b'));
-        app.input = "draft".into();
+        app.handle_paste("draft");
         let revision = app.messages_rev;
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.expand_tool_output);
         assert!(app.messages_rev > revision);
-        assert_eq!(app.input, "draft");
+        assert_eq!(app.composer.text(), "draft");
     }
 
     #[test]
@@ -1728,28 +1598,7 @@ mod tests {
         let mut app = test_app();
         type_str(&mut app, "/voi");
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/voice");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_key_press_interrupts_speech_and_restores_the_badge() {
-        let mut config = crate::voice::VoiceConfig::default();
-        config.speak.insert("en".into(), "sleep 30".into());
-        config.speak_default = Some("en".into());
-        let speaking = Speaking::start(&config, "long reply").unwrap();
-        let mut app = test_app();
-        app.voice_badge = Some("voice".into());
-        let backend = ratatui::backend::TestBackend::new(60, 20);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let shutdown = tokio_util::sync::CancellationToken::new();
-        let started = std::time::Instant::now();
-        let mut keys = SingleEvent(Some(Event::Key(key(KeyCode::Char('x')))));
-        speak_reply(speaking, &mut app, &mut terminal, &mut keys, &shutdown)
-            .await
-            .unwrap();
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(app.voice_badge.as_deref(), Some("voice"));
+        assert_eq!(app.composer.text(), "/voice");
     }
 
     #[test]
@@ -1757,21 +1606,8 @@ mod tests {
         let mut app = test_app();
         type_str(&mut app, "/comp");
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/compact");
-        assert_eq!(app.cursor, 8);
-    }
-
-    /// Mirror the event loop's Enter routing: it decides between submitting
-    /// and delegating *before* handle_key runs, so a test that only calls
-    /// handle_key does not exercise the real path. An earlier version of these
-    /// tests missed exactly that, and a bare `/` was submitted to the model.
-    fn press_enter_via_event_loop(app: &mut ChatApp) -> Option<String> {
-        if app.mode == Mode::Input && !app.completion_is_open() {
-            app.take_input()
-        } else {
-            app.handle_key(key(KeyCode::Enter));
-            None
-        }
+        assert_eq!(app.composer.text(), "/compact");
+        assert_eq!(app.composer.cursor(), 8);
     }
 
     #[test]
@@ -1780,20 +1616,24 @@ mod tests {
         // came back as "Unknown command: /".
         let mut app = test_app();
         type_str(&mut app, "/");
-        let submitted = press_enter_via_event_loop(&mut app);
+        let submitted = app.handle_key(key(KeyCode::Enter));
         assert!(
             submitted.is_none(),
             "must not submit while the menu is open"
         );
-        assert_eq!(app.input, "/help", "Enter accepts the first entry");
+        assert_eq!(
+            app.composer.text(),
+            "/help",
+            "Enter accepts the first entry"
+        );
     }
 
     #[test]
     fn enter_submits_once_the_menu_has_closed() {
         let mut app = test_app();
         type_str(&mut app, "/");
-        press_enter_via_event_loop(&mut app); // accepts /help, closing the menu
-        let submitted = press_enter_via_event_loop(&mut app);
+        app.handle_key(key(KeyCode::Enter)); // accepts /help, closing the menu
+        let submitted = app.handle_key(key(KeyCode::Enter));
         assert_eq!(submitted.as_deref(), Some("/help"));
     }
 
@@ -1801,7 +1641,7 @@ mod tests {
     fn enter_submits_ordinary_text_untouched() {
         let mut app = test_app();
         type_str(&mut app, "hello there");
-        let submitted = press_enter_via_event_loop(&mut app);
+        let submitted = app.handle_key(key(KeyCode::Enter));
         assert_eq!(submitted.as_deref(), Some("hello there"));
     }
 
@@ -1812,11 +1652,13 @@ mod tests {
         let mut app = test_app();
         type_str(&mut app, "/comp");
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "/compact");
+        assert_eq!(app.composer.text(), "/compact");
 
         // Menu is now closed (exact match), so the next Enter is a real submit.
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.input, "/compact", "second Enter leaves the line intact");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)).as_deref(),
+            Some("/compact")
+        );
     }
 
     #[test]
@@ -1828,7 +1670,11 @@ mod tests {
         assert_eq!(app.scroll, before, "the transcript must not scroll");
 
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/context ", "Down moved to the second entry");
+        assert_eq!(
+            app.composer.text(),
+            "/context ",
+            "Down moved to the second entry"
+        );
     }
 
     #[test]
@@ -1847,11 +1693,11 @@ mod tests {
 
         // Dismissed: Tab is now an ordinary key, so the line is unchanged.
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/co");
+        assert_eq!(app.composer.text(), "/co");
 
         type_str(&mut app, "m");
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/compact", "typing re-arms completion");
+        assert_eq!(app.composer.text(), "/compact", "typing re-arms completion");
     }
 
     #[test]
@@ -1859,12 +1705,16 @@ mod tests {
         let mut app = test_app();
         type_str(&mut app, "/co");
         app.handle_key(key(KeyCode::Down));
-        app.take_input();
+        app.composer.take();
 
         // A stale selection must not carry into the next command.
         type_str(&mut app, "/co");
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "/cost", "selection reset to the first entry");
+        assert_eq!(
+            app.composer.text(),
+            "/cost",
+            "selection reset to the first entry"
+        );
     }
 
     #[test]
@@ -1872,7 +1722,11 @@ mod tests {
         let mut app = test_app();
         type_str(&mut app, "what about /co");
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.input, "what about /co", "no completion mid-line");
+        assert_eq!(
+            app.composer.text(),
+            "what about /co",
+            "no completion mid-line"
+        );
     }
 
     #[test]
@@ -1911,16 +1765,16 @@ mod tests {
         for character in ['a', 'é', '界'] {
             app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
         }
-        assert_eq!(app.input, "aé界");
-        assert_eq!(app.cursor, 3);
+        assert_eq!(app.composer.text(), "aé界");
+        assert_eq!(app.composer.cursor(), 3);
 
         app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
-        assert_eq!(app.input, "a界");
-        assert_eq!(app.cursor, 1);
+        assert_eq!(app.composer.text(), "a界");
+        assert_eq!(app.composer.cursor(), 1);
 
         app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
-        assert_eq!(app.input, "a");
+        assert_eq!(app.composer.text(), "a");
     }
 
     #[test]
@@ -1930,8 +1784,11 @@ mod tests {
 
         app.handle_paste(&pasted);
 
-        assert_eq!(app.input, pasted.replace("\r\n", "\n").replace('\r', "\n"));
-        assert_eq!(app.cursor, app.input.chars().count());
+        assert_eq!(
+            app.composer.text(),
+            pasted.replace("\r\n", "\n").replace('\r', "\n")
+        );
+        assert_eq!(app.composer.cursor(), app.composer.text().chars().count());
     }
 
     #[test]
@@ -2070,6 +1927,28 @@ mod turn_tests {
     use crate::test_support::{scripted_engine, tool_use};
     use ratatui::backend::TestBackend;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_key_press_interrupts_speech_and_restores_the_badge() {
+        let mut config = crate::voice::VoiceConfig::default();
+        config.speak.insert("en".into(), "sleep 30".into());
+        config.speak_default = Some("en".into());
+        let speaking = Speaking::start(&config, "long reply").unwrap();
+        let mut app = ChatApp::new("test", Theme::dark());
+        app.voice_badge = Some("voice".into());
+        let backend = ratatui::backend::TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started = std::time::Instant::now();
+        let mut keys = ScriptedKeys(vec![ch('x')].into());
+        speak_reply(speaking, &mut app, &mut terminal, &mut keys, &shutdown)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(app.voice_badge.as_deref(), Some("voice"));
+        assert_eq!(app.composer.text(), "x");
+    }
+
     struct ScriptedKeys(std::collections::VecDeque<KeyEvent>);
 
     struct ScriptedEvents(std::collections::VecDeque<Event>);
@@ -2184,7 +2063,9 @@ mod turn_tests {
 
     #[test]
     fn streaming_paste_preserves_multiline_unicode_until_explicit_enter() {
-        let buffer = Arc::new(Mutex::new(String::from("prefix ")));
+        let mut app = ChatApp::new("test", Theme::dark());
+        app.mode = Mode::Streaming;
+        app.handle_paste("prefix ");
         let steering = SteeringQueue::default();
         let mut keys = ScriptedEvents(
             vec![
@@ -2193,15 +2074,23 @@ mod turn_tests {
             ]
             .into(),
         );
-        assert!(!poll_stream_key(&mut keys, &buffer, &steering).unwrap());
-        assert_eq!(*buffer.lock().unwrap(), "prefix 界\nsecond\nthird\n");
+        assert!(!handle_stream_event(
+            &mut app,
+            keys.poll_event().unwrap().unwrap(),
+            &steering
+        ));
+        assert_eq!(app.composer.text(), "prefix 界\nsecond\nthird\n");
         assert!(steering.lock().unwrap().is_empty());
-        assert!(!poll_stream_key(&mut keys, &buffer, &steering).unwrap());
+        assert!(!handle_stream_event(
+            &mut app,
+            keys.poll_event().unwrap().unwrap(),
+            &steering
+        ));
         assert_eq!(
             steering.lock().unwrap().pop_front().unwrap(),
             "prefix 界\nsecond\nthird"
         );
-        assert!(buffer.lock().unwrap().is_empty());
+        assert!(app.composer.text().is_empty());
     }
 
     #[tokio::test]
@@ -2209,6 +2098,7 @@ mod turn_tests {
         for pasted in ["y\n", "a\r\n", "n\n", "please inspect 界\nfirst"] {
             let mut app = ChatApp::new("test", Theme::dark());
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            app.handle_paste("unfinished");
             let mut keys =
                 ScriptedEvents(vec![Event::Paste(pasted.into()), Event::Key(enter())].into());
             let response = prompt_permission_tui(
@@ -2227,12 +2117,14 @@ mod turn_tests {
                 PermissionResponse::Redirect(normalize_paste(pasted))
             );
             assert!(keys.0.is_empty(), "only the physical Enter submits");
+            assert_eq!(app.composer.text(), "unfinished");
         }
     }
 
     #[test]
     fn streaming_ignores_key_release_and_keeps_ctrl_c_after_paste() {
-        let buffer = Arc::new(Mutex::new(String::new()));
+        let mut app = ChatApp::new("test", Theme::dark());
+        app.mode = Mode::Streaming;
         let steering = SteeringQueue::default();
         let mut keys = ScriptedEvents(
             vec![
@@ -2246,10 +2138,68 @@ mod turn_tests {
             ]
             .into(),
         );
-        assert!(!poll_stream_key(&mut keys, &buffer, &steering).unwrap());
-        assert!(!poll_stream_key(&mut keys, &buffer, &steering).unwrap());
+        assert!(!handle_stream_event(
+            &mut app,
+            keys.poll_event().unwrap().unwrap(),
+            &steering
+        ));
+        assert!(!handle_stream_event(
+            &mut app,
+            keys.poll_event().unwrap().unwrap(),
+            &steering
+        ));
         assert!(steering.lock().unwrap().is_empty());
-        assert!(poll_stream_key(&mut keys, &buffer, &steering).unwrap());
+        assert!(handle_stream_event(
+            &mut app,
+            keys.poll_event().unwrap().unwrap(),
+            &steering
+        ));
+        app.mode = Mode::Input;
+        assert_eq!(app.handle_key(enter()).as_deref(), Some("draft"));
+    }
+
+    #[test]
+    fn unfinished_draft_and_cursor_survive_turn_end() {
+        let mut app = type_input("ab");
+        let steering = SteeringQueue::default();
+        app.mode = Mode::Streaming;
+        for event in [
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            Event::Paste("界".into()),
+            Event::Key(ch('x')),
+            Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+        ] {
+            assert!(!handle_stream_event(&mut app, event, &steering));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        for mode in [Mode::Streaming, Mode::Input] {
+            app.mode = mode;
+            terminal.draw(|f| ui::draw_chat(f, &mut app)).unwrap();
+            // The wide character occupies two terminal cells.
+            assert!(buffer_text(&terminal).contains("a界 b"));
+            assert_eq!(terminal.get_cursor_position().unwrap().x, 4);
+        }
+        app.handle_key(ch('!'));
+        assert_eq!(app.handle_key(enter()).as_deref(), Some("a界!b"));
+        assert_eq!(app.handle_key(enter()), None);
+        assert!(steering.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn streaming_completion_keeps_commands_local_until_idle() {
+        let mut app = type_input("/comp");
+        app.mode = Mode::Streaming;
+        let steering = SteeringQueue::default();
+        for _ in 0..2 {
+            assert!(!handle_stream_event(
+                &mut app,
+                Event::Key(enter()),
+                &steering
+            ));
+        }
+        assert!(steering.lock().unwrap().is_empty());
+        app.mode = Mode::Input;
+        assert_eq!(app.handle_key(enter()).as_deref(), Some("/compact"));
     }
 
     impl KeySource for ScriptedKeys {
