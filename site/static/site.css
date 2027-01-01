@@ -1,0 +1,205 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#fbf1c7, #282828);
+  --ink: light-dark(#3c3836, #ebdbb2);
+  --quiet: light-dark(#665c54, #a89984);
+  --line: light-dark(#bdae93, #665c54);
+  --accent: light-dark(#346644, #8ec07c);
+  --display: v, Impact, sans-serif;
+  --duck: url(/art/soft-serve-light.svg);
+  --claw: url(/art/claux-claw-ink.png);
+  --pad: clamp(18px, 4vw, 88px);
+  background: var(--paper);
+  color: var(--ink);
+  font-synthesis: none;
+  container-type: inline-size;
+}
+[data-scheme="light"] { color-scheme: light }
+[data-scheme="dark"] { color-scheme: dark }
+[data-scheme="dark"] {
+  --duck: url(/art/soft-serve-dark.svg);
+  --claw: url(/art/claux-claw-cream.png);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-scheme]) {
+    --duck: url(/art/soft-serve-dark.svg);
+    --claw: url(/art/claux-claw-cream.png);
+  }
+}
+body {
+  width: min(100% - 2 * var(--pad), clamp(1100px, 75%, 1440px));
+  margin: auto;
+  font: 1.25rem/1.45 a, sans-serif;
+}
+a, button { color: inherit; text-decoration: none }
+button { background: none; font: inherit; cursor: pointer; padding: 0; border: 0; min-height: 44px }
+:is(a, button):is(:hover, :active, [aria-current]) { color: var(--accent) }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px }
+.skip { position: absolute; top: -12rem; padding: .4em; background: var(--paper); z-index: 2 }
+.skip:focus { top: 8px }
+h1, h2, p { margin: 0 }
+h1, h2, .tagline, nav, .actions, .repo { font: 400 1.35rem/1.1 var(--display); text-transform: uppercase }
+.wordmark { font: 400 2.9rem/1 "Flyrail Extra Wide", sans-serif }
+header, .brand, nav, .actions, .actions a, footer, .repo { display: flex; align-items: center }
+header { padding: 1.5rem .75rem; border-bottom: 3px solid; gap: 2rem }
+.brand { gap: 1rem; margin-right: auto }
+i { width: 70px; aspect-ratio: 12/7; background: var(--duck) center / contain no-repeat }
+nav { gap: 2rem; font-size: 1.18rem }
+nav a { padding-block: .75rem }
+#scheme {
+  color: var(--ink);
+  border: 2px solid;
+  border-radius: 2rem;
+  padding: 3px;
+  line-height: 0;
+}
+#scheme:is(:hover,:active) { color: var(--accent) }
+#scheme svg { width: 34px; padding: 6px; border-radius: 50%; fill: none; stroke: currentColor; stroke-width: 2 }
+#scheme svg:last-child { fill: currentColor }
+[data-scheme="dark"] #scheme svg:first-child,
+[data-scheme="light"] #scheme svg:last-child { background: var(--ink); color: var(--paper) }
+[data-scheme="dark"] #scheme:is(:hover,:active) svg:first-child,
+[data-scheme="light"] #scheme:is(:hover,:active) svg:last-child { background: var(--accent) }
+.hero {
+  display: grid;
+  grid-template-columns: 60% 40%;
+  position: relative;
+  isolation: isolate;
+}
+.hero::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 10% calc((100% - 100cqw) / 2) 0 42%;
+  background: url(/livery.svg) center / 100% 100% no-repeat;
+}
+.intro { padding: 3.6rem 0 3rem 1.4rem }
+h1.wordmark { font-size: 9rem; width: max-content; margin-left: -.03em }
+.tagline { font-size: 2.7rem; color: var(--accent); margin: .25rem 0 1rem }
+.lead { max-width: 29rem; font-size: 1.48rem; line-height: 1.18 }
+.actions { gap: 1rem; margin-top: 1.6rem }
+.actions a {
+  gap: .7rem;
+  padding: 1rem 1.6rem;
+  background: var(--ink);
+  color: var(--paper);
+}
+.actions a:is(:hover,:active) { background: var(--accent) }
+.actions svg { width: 1.25em }
+.machine { display: grid; place-items: center; padding: 2rem 5% 2rem 4% }
+.machine img { display: block; width: min(100%, 518px); height: auto }
+.cycle {
+  border-top: 3px solid;
+  padding: 1.9rem 0;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  text-align: center;
+}
+.cycle div { padding: 0 .8rem }
+.cycle div + div { border-left: 1px solid var(--quiet) }
+.cycle svg { width: 54px; fill: none; stroke: currentColor; stroke-width: 2.9; stroke-linejoin: round; stroke-linecap: round }
+.cycle h2 { font-size: 2rem; margin: .25rem 0 .45rem }
+.cycle p { max-width: 13rem; margin: auto; line-height: 1.2 }
+footer {
+  border-top: 3px solid;
+  padding-block: 2.5rem;
+  gap: 1.5rem;
+}
+.repo { gap: .85rem; font-size: 1.2rem }
+.repo i { width: 28px; aspect-ratio: 238/314; background-image: var(--claw) }
+footer div {
+  color: var(--quiet);
+  font: 1rem/1.4 var(--display);
+  text-transform: uppercase;
+}
+footer div::before { content: "· "; }
+article a { font-weight: 700 }
+footer nav { margin-left: auto; font-size: 1.1rem; gap: 3rem }
+article { max-width: 45rem; margin: 4rem auto 6rem; overflow-wrap: anywhere }
+article h1 { font-size: 4rem; color: var(--accent) }
+article h2 { font-size: 2rem; margin-top: 2.4rem }
+article p, pre { margin: 1rem 0 }
+article a { text-decoration: underline; text-underline-offset: .18em }
+article a:is(:hover,:active) { text-decoration: none }
+code { font: .83em/1.6 m, monospace }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: .8rem 1rem; border: 1px solid var(--line) }
+pre:has(button) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .7rem }
+pre button { font: 700 1rem a, sans-serif; min-width: 48px }
+pre button:focus-visible { outline-offset: 0 }
+@media (min-width: 1730px) {
+  h1.wordmark { font-size: 10.5rem }
+  .tagline { font-size: 3.25rem }
+  .intro { padding-block: 4.5rem }
+  .lead { font-size: 1.65rem; max-width: 34rem }
+}
+@media (max-width: 1180px) {
+  .wordmark { font-size: 2.25rem }
+  header, nav { gap: 1.1rem }
+  nav { font-size: 1.05rem }
+  h1.wordmark { font-size: 7.2rem }
+  .tagline { font-size: 2.1rem }
+  .lead { font-size: 1.3rem; max-width: 25rem }
+  .intro { padding: 2.6rem 0 2.6rem .6rem }
+  .actions a { font-size: 1.16rem; padding: .9rem 1.2rem }
+  footer { gap: 1rem }
+  footer nav { gap: 1.5rem }
+}
+@media (max-width: 980px) {
+  header { flex-wrap: wrap; padding: 1rem 0 .2rem; gap: .5rem }
+  header nav { order: 1; width: 100%; justify-content: space-between; flex-wrap: wrap; gap: 0 1rem }
+  h1.wordmark { font-size: 5.6rem }
+  .tagline { font-size: 1.65rem }
+  .lead { font-size: 1.12rem; max-width: 19rem }
+  .actions { gap: .6rem }
+  .actions a { font-size: 1rem; padding: .8rem }
+  .cycle p { font-size: 1.1rem }
+  footer { display: grid; grid-template-columns: 1fr auto; gap: .4rem 1rem; padding-block: 2rem }
+  footer div { font: 1rem/1.35 a, sans-serif; text-transform: none; text-wrap: balance }
+  footer div::before { content: none }
+  footer nav { grid-area: 1 / 2 / 3 / 3 }
+}
+@media (max-width: 750px) {
+  .hero { display: block }
+  .hero::before { display: none }
+  .machine { position: relative; padding: 1.4rem 0 2rem }
+  .machine::before {
+    content: "";
+    position: absolute;
+    inset: 0 calc((100% - 100cqw) / 2) 0 0;
+    background: url(/livery.svg) center / 100% 100% no-repeat;
+    z-index: -1;
+  }
+  .machine img { width: min(78%, 385px) }
+  .intro { padding: 2rem 0 0 }
+  .lead { max-width: 29rem; font-size: 1.25rem }
+  .actions { margin-top: 1.25rem }
+  .cycle { grid-template-columns: repeat(2,1fr); row-gap: 2rem }
+  .cycle div:nth-child(odd) { border: 0 }
+  .cycle h2 { font-size: 1.65rem }
+  footer { grid-template-columns: 1fr; padding-block: 1.6rem }
+  footer nav { grid-area: auto; margin: .5rem 0 0; justify-content: space-between }
+  article { font-size: 1.15rem; margin: 2rem auto }
+  article h1 { font-size: 2.5rem }
+}
+@media (max-width: 540px) {
+  .wordmark { font-size: 1.8rem }
+  .brand { gap: .5rem }
+  i { width: 48px }
+  header nav { justify-content: center; gap: 0 1.1rem }
+  h1.wordmark { font-size: 4.8rem }
+  .tagline { font-size: 1.5rem }
+  .actions a { font-size: .97rem; padding: .9rem .75rem }
+  .cycle div { padding: 0 .4rem }
+  .cycle p { font-size: 1rem }
+  .cycle svg { width: 42px }
+}
+@media (max-width: 380px) {
+  .wordmark { font-size: 1.52rem }
+  h1.wordmark { font-size: 3.9rem }
+  .tagline { font-size: 1.23rem }
+  .actions a { font-size: .86rem; padding-inline: .55rem }
+  .actions svg { display: none }
+  .cycle h2 { font-size: 1.35rem }
+  footer nav { font-size: .95rem }
+}

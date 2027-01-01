@@ -1,0 +1,5 @@
+base_url = "https://claux.getmoist.dev"
+title = "Claux"
+description = "An open-source harness for agentic software engineering. Run tools, check changes and resume work from your terminal."
+[extra]
+navigation = ["Docs", "Architecture", "Evidence", "Field Notes", "Colophon"]

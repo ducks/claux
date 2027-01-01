@@ -1,0 +1,27 @@
+@font-face {
+  font-family: v;
+  src: url(/fonts/vault-alarm-regular.woff2) format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: a;
+  src: url(/fonts/atkinson-hyperlegible-regular.woff2) format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: a;
+  font-weight: bold;
+  src: url(/fonts/atkinson-hyperlegible-bold.woff2) format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: m;
+  src: url(/fonts/berkeley-mono-regular.woff2) format("woff2");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Flyrail Extra Wide";
+  src: url(/fonts/Flyrail-ExtraWide.woff2) format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}

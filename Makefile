@@ -101,3 +101,15 @@ install-hooks:
 	@printf '#!/usr/bin/env bash\nset -e\nexec make lint\n' > .git/hooks/pre-push
 	@chmod +x .git/hooks/pre-push
 	@echo "Installed pre-push hook -> make lint"
+
+.PHONY: site site-check site-dev
+site:
+	python3 site/prepare.py
+	cd site && zola build
+
+site-check: site
+	python3 site/check.py
+
+site-dev:
+	python3 site/prepare.py
+	cd site && zola serve --interface 127.0.0.1 --port 14126

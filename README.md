@@ -1288,3 +1288,38 @@ Glob and Grep use bounded blocking workers with cancellation checks, a five-seco
 cooperative budget, entry/result limits, and explicit partial-results notices.
 Grep also bounds file reads. See [filesystem search limits](docs/filesystem-search-limits.md)
 for defaults and filesystem I/O limitations.
+
+## Static product site
+
+The six pages under `site/` use Zola (tested with 0.23.6), Python 3 and the
+site Nix shell. From a clean checkout, run `nix-shell site/shell.nix`, then
+`make site-check` for a local build and offline checks. `make site-dev` serves
+a live preview at <http://127.0.0.1:14126/>. Run `cd site && zola check` to
+also check external links. These commands do not deploy.
+
+Local preview requires the authorized Claux design kit at
+`~/Downloads/Claux-Homepage-Assets.zip` and Soft Serve assets installed in
+`../generalpurpose.design/static` (GPD revision `dd9dafa`). Override these
+locations with `CLAUX_KIT` and `GPD_STATIC`. The manifest pins exact files.
+The fonts are licensed for use on claux.getmoist.dev. Keep the private kit,
+staged webfonts and generated `site/public/` out of Git. The site build includes
+only the webfonts needed for rendering.
+
+The Claux Pages workflow deploys changes under `site/` or to the workflow
+itself on main. It also supports manual runs on main. The five webfonts are
+base64-encoded GitHub Actions secrets named after their uppercase filenames
+with dots and hyphens replaced by underscores. The build verifies these and
+the tracked production artwork against `site/assets.sha256` before publishing
+to https://claux.getmoist.dev/. No analytics endpoint is configured.
+
+With the built site running on port 14126, use the Moist development tools
+for optional Chromium checks. From the repository root run
+
+```sh
+NODE_PATH="$PWD/../getmoist.dev/node_modules" CHROMIUM="$(command -v chromium)" \
+  PROOFS=/tmp/claux-previews node site/browser.cjs
+```
+
+The browser checks use Playwright 1.65.1 and @axe-core/playwright 4.14.0.
+They exercise navigation, themes, accessibility, clipboard handling and
+responsive layouts. Omit `PROOFS` to skip screenshot output.
