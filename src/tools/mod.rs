@@ -2,6 +2,7 @@ pub(crate) mod agent;
 pub(crate) mod artifact;
 mod bash;
 mod criteria;
+mod discovery;
 mod edit;
 mod glob;
 mod grep;
@@ -97,6 +98,9 @@ pub trait Tool: Send + Sync {
 /// Registry holding all available tools.
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
+    discovery: discovery::Catalog,
+    recall: bool,
+    restricted_worker: bool,
     task_report: Option<task_report::SharedReport>,
     pub artifacts: Option<artifact::Store>,
     pub jobs: Arc<jobs::JobManager>,
@@ -147,6 +151,7 @@ impl ToolRegistry {
         resolved: &crate::config::ResolvedModel,
     ) -> Result<()> {
         if config.managed_read_only {
+            self.restricted_worker = true;
             self.tools
                 .retain(|tool| matches!(tool.name(), "Read" | "Glob" | "Grep" | "WebFetch"));
         } else {
@@ -226,6 +231,9 @@ impl ToolRegistry {
             live_mcp: None,
             task_report: None,
             artifacts: None,
+            recall: false,
+            restricted_worker: false,
+            discovery: Default::default(),
         }
     }
 
@@ -256,6 +264,9 @@ impl ToolRegistry {
             live_mcp: None,
             task_report: None,
             artifacts: None,
+            recall: false,
+            restricted_worker: false,
+            discovery: Default::default(),
         }
     }
 
@@ -412,16 +423,30 @@ impl ToolRegistry {
         }
     }
 
+    pub(crate) fn set_recall(&mut self, enabled: bool) {
+        // Compaction must not widen a managed worker's fixed tool allowlist.
+        self.recall = enabled && !self.restricted_worker;
+    }
+
     /// Get tool definitions for the API request.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools
+        let mut definitions: Vec<_> = self
+            .tools
             .iter()
+            .filter(|t| t.mcp_server().is_none() || self.discovery.visible(t.name()))
             .map(|t| ToolDefinition {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
                 input_schema: t.input_schema(),
             })
-            .collect()
+            .collect();
+        if let Some(search) = self.discovery.definition() {
+            definitions.push(search);
+        }
+        if self.recall {
+            definitions.push(crate::query::recall::definition());
+        }
+        definitions
     }
 
     /// Execute a tool by name.
@@ -444,7 +469,11 @@ impl ToolRegistry {
         progress: Option<tokio::sync::watch::Sender<String>>,
     ) -> ToolOutput {
         let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
-            let available: Vec<&str> = self.tools.iter().map(|t| t.name()).collect();
+            let available = self
+                .definitions()
+                .into_iter()
+                .map(|t| t.name)
+                .collect::<Vec<_>>();
             return ToolOutput {
                 images: Vec::new(),
                 sub_agent: None,
@@ -478,6 +507,9 @@ impl ToolRegistry {
 
     /// Check if a tool is read-only.
     pub fn is_read_only(&self, name: &str) -> bool {
+        if self.is_context_tool(name) {
+            return true;
+        }
         self.tools
             .iter()
             .find(|t| t.name() == name)
@@ -498,6 +530,7 @@ mod tests {
         let resolved = config.default_resolved_model()?;
         let mut registry = ToolRegistry::without_agent_for_tests();
         registry.configure_managed_tasks(&config, &resolved)?;
+        registry.set_recall(true);
         let names: Vec<_> = registry
             .definitions()
             .into_iter()
@@ -522,7 +555,11 @@ mod tests {
             "test"
         }
         fn input_schema(&self) -> Value {
-            json!({"type": "object"})
+            if self.server == "large" {
+                json!({"type":"object","description":"x".repeat(18000)})
+            } else {
+                json!({"type": "object"})
+            }
         }
         fn is_read_only(&self) -> bool {
             true
@@ -538,6 +575,127 @@ mod tests {
                 sub_agent: None,
             })
         }
+    }
+
+    fn discovery_fixture(server: &str, count: usize) -> ToolRegistry {
+        let mut registry = ToolRegistry::without_agent_for_tests();
+        for i in 0..count {
+            registry
+                .add_tools(vec![Box::new(OwnedMcpTool {
+                    name: format!("mcp__{server}__lookup_{i:02}"),
+                    server: server.into(),
+                })])
+                .unwrap();
+        }
+        registry
+    }
+
+    #[test]
+    fn discovery_thresholds_overrides_and_permission_boundaries() {
+        use crate::config::ToolDiscovery::*;
+        use crate::permissions::{PermissionChecker, PermissionMode, PermissionRules};
+        let normal = PermissionChecker::new(PermissionMode::Default);
+        for (server, n, mode, deferred) in [
+            ("tiny", 24, Auto, false),
+            ("large", 2, Auto, true),
+            ("tiny", 25, Auto, true),
+            ("tiny", 1, Deferred, true),
+            ("large", 25, Eager, false),
+        ] {
+            let mut registry = discovery_fixture(server, n);
+            registry.configure_discovery(mode, &normal);
+            assert_eq!(registry.is_context_tool("ToolSearch"), deferred);
+            assert_eq!(
+                registry
+                    .definitions()
+                    .iter()
+                    .filter(|d| d.name.starts_with("mcp__"))
+                    .count(),
+                if deferred { 0 } else { n }
+            );
+        }
+        let mut registry = discovery_fixture("a", 2);
+        let policy = PermissionChecker::new(PermissionMode::Bypass)
+            .with_rules(PermissionRules::parse(&[], &["mcp__a__lookup_01".into()], &[]).unwrap());
+        registry.configure_discovery(Deferred, &policy);
+        assert!(!registry.catalog_status().contains("lookup_01"));
+        let (result, _) = registry.discover(json!({"query":"lookup"})).unwrap();
+        assert!(!result.contains("lookup_01"));
+        registry.rebuild_catalog(&PermissionChecker::new(PermissionMode::Plan));
+        assert!(!registry.is_context_tool("ToolSearch"));
+        assert!(!registry.catalog_status().contains("lookup"));
+    }
+
+    #[test]
+    fn discovery_ranks_a_multi_operation_request_and_disambiguates_servers() {
+        use crate::permissions::{PermissionChecker, PermissionMode};
+        let mut registry = discovery_fixture("noise", 40);
+        for (server, tool) in [
+            ("issues", "list"),
+            ("code", "list"),
+            ("code", "review"),
+            ("code", "merge"),
+            ("code", "checks"),
+        ] {
+            registry
+                .add_tools(vec![Box::new(OwnedMcpTool {
+                    name: format!("mcp__{server}__{tool}"),
+                    server: server.into(),
+                })])
+                .unwrap();
+        }
+        registry.configure_discovery(
+            crate::config::ToolDiscovery::Auto,
+            &PermissionChecker::new(PermissionMode::Default),
+        );
+        let (results, _) = registry
+            .discover(json!({"query":"code list review merge checks"}))
+            .unwrap();
+        for tool in ["list", "review", "merge", "checks"] {
+            assert!(results.contains(&format!("mcp__code__{tool}")));
+        }
+        let (exact, _) = registry
+            .discover(json!({"query":"mcp__issues__list"}))
+            .unwrap();
+        assert!(exact.contains("mcp__issues__list") && !exact.contains("mcp__code__list"));
+    }
+
+    #[tokio::test]
+    async fn discovery_paging_reset_and_unload_keep_activation_session_local() {
+        use crate::permissions::{PermissionChecker, PermissionMode};
+        let policy = PermissionChecker::new(PermissionMode::Default);
+        let mut registry = discovery_fixture("a__b", 30);
+        registry.configure_discovery(crate::config::ToolDiscovery::Auto, &policy);
+        let exact = json!({"query":"mcp__a__b__lookup_25"});
+        let (result, changed) = registry.discover(exact.clone()).unwrap();
+        assert!(changed && result.contains("lookup_25") && !result.contains("lookup_00"));
+        assert!(!registry.discover(exact).unwrap().1);
+        assert!(registry
+            .discover(json!({"query":"lookup","page":0}))
+            .is_err());
+        for page in 1..=4 {
+            let (result, _) = registry
+                .discover(json!({"query":"lookup","page":page}))
+                .unwrap();
+            assert!(result.contains(&format!("lookup_{:02}", (page - 1) * 5)));
+        }
+        let names = registry
+            .definitions()
+            .into_iter()
+            .map(|d| d.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names.iter().filter(|n| n.starts_with("mcp__")).count(), 16);
+        assert!(!names.iter().any(|n| n.ends_with("lookup_25")));
+        registry.reset_discovery(&policy);
+        assert!(!registry
+            .definitions()
+            .iter()
+            .any(|d| d.name.starts_with("mcp__")));
+        registry.discover(json!({"query":"lookup"})).unwrap();
+        registry.manage_mcp("unload a__b").await.unwrap();
+        registry.rebuild_catalog(&policy);
+        assert!(!registry.catalog_status().contains("lookup"));
+        assert!(!registry.is_context_tool("ToolSearch"));
     }
 
     #[tokio::test]

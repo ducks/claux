@@ -93,8 +93,19 @@ pub struct ProviderConfig {
     pub allow_eof_without_finish_reason: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolDiscovery {
+    #[default]
+    Auto,
+    Eager,
+    Deferred,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_discovery: Option<ToolDiscovery>,
     pub provider: String,
     pub model: String,
     #[serde(default)]
@@ -399,6 +410,10 @@ pub struct Config {
     #[serde(default = "default_generated_mcp_dir")]
     pub generated_mcp_dir: PathBuf,
 
+    /// MCP schema visibility. Named profiles can override this default.
+    #[serde(default)]
+    pub tool_discovery: ToolDiscovery,
+
     /// MCP server configuration
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -600,6 +615,7 @@ impl Default for Config {
             model_pricing: std::collections::HashMap::new(),
             openai_provider_name: None,
             plugins: Vec::new(),
+            tool_discovery: ToolDiscovery::default(),
             mcp_servers: Vec::new(),
             generated_mcp_dir: default_generated_mcp_dir(),
             trusted_projects: Vec::new(),
