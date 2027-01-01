@@ -1,0 +1,48 @@
+name: Claux Pages
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Build and verify static site
+        env:
+          CLAUX_PAGES: '1'
+          FLYRAIL_EXTRAWIDE_WOFF2: ${{ secrets.FLYRAIL_EXTRAWIDE_WOFF2 }}
+          VAULT_ALARM_REGULAR_WOFF2: ${{ secrets.VAULT_ALARM_REGULAR_WOFF2 }}
+          ATKINSON_HYPERLEGIBLE_REGULAR_WOFF2: ${{ secrets.ATKINSON_HYPERLEGIBLE_REGULAR_WOFF2 }}
+          ATKINSON_HYPERLEGIBLE_BOLD_WOFF2: ${{ secrets.ATKINSON_HYPERLEGIBLE_BOLD_WOFF2 }}
+          BERKELEY_MONO_REGULAR_WOFF2: ${{ secrets.BERKELEY_MONO_REGULAR_WOFF2 }}
+        run: nix-shell site/shell.nix --run 'make site-check'
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site/public
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

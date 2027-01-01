@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" preserveAspectRatio="none" fill="none" stroke-width="39">
+  <defs><path id="rail" d="M-90 655C215 655 65 282 258 282H435C630 282 595 86 810 86H870"/></defs>
+  <use href="#rail" stroke="#fabd2f" transform="translate(-40 -52)"/>
+  <use href="#rail" stroke="#fe8019"/>
+  <use href="#rail" stroke="#98971a" transform="translate(40 52)"/>
+</svg>

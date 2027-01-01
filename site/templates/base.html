@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="/mode.js" data-key="claux:scheme"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% set label = "Claux · Engineering harness" %}{% set desc = config.description %}
+  {% if page %}{% set label = page.title ~ " · Claux" %}{% set desc = page.description %}{% endif %}
+  <title>{{ label }}</title>
+  <meta name="description" content="{{ desc }}">
+  <link rel="canonical" href="{{ current_url }}">
+  <meta property="og:url" content="{{ current_url }}">
+  <meta property="og:title" content="{{ label }}">
+  <meta property="og:description" content="{{ desc }}">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="{{ get_url(path='art/claux-nameplate.png') }}">
+  <meta property="og:image:alt" content="Claux mechanical claw. Run. Verify. Record. Repeat.">
+  <link rel="icon" href="/art/claux-claw-ink.png">
+  <link rel="icon" media="(prefers-color-scheme: dark)" href="/art/claux-claw-cream.png">
+  <link rel="preload" href="/fonts/Flyrail-ExtraWide.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/site.css">
+  {% if page %}<script defer src="/copy.js"></script>{% endif %}
+</head>
+<body>
+<button class="skip" hidden>Skip to content</button>
+<header>
+  <a class="brand wordmark" href="/" aria-label="Claux home"><i aria-hidden="true"></i>CLAUX</a>
+  <nav aria-label="Main">
+    {% for name in config.extra.navigation %}
+    {% set url = "/" ~ name | slugify ~ "/" %}
+    <a href="{{ url }}"{% if current_path == url %} aria-current="page"{% endif %}>{{ name }}</a>
+    {% endfor %}
+  </nav>
+  <button hidden id="scheme" aria-label="Change theme">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 0v4m0 16v4M0 12h4m16 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3"/></svg>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 16A10 10 0 0 1 8 3a10 10 0 1 0 11 13Z"/></svg>
+  </button>
+</header>
+<main tabindex="-1">{% block content %}
+  <article>
+    <h1>{{ page.title }}</h1>
+    {{ page.content | safe }}
+  </article>
+{% endblock %}</main>
+<footer>
+  <a class="repo" href="https://github.com/ducks/claux"><i aria-hidden="true"></i>ducks/claux</a>
+  <div>A <a href="https://getmoist.dev/">Moist</a> product. Designed by <a href="https://generalpurpose.design/">General Purpose Design</a>.</div>
+  <nav aria-label="Repository">
+    <a href="https://github.com/ducks/claux">GitHub</a>
+    <a href="https://github.com/ducks/claux/issues">Issues</a>
+    <a href="https://github.com/ducks/claux/releases">Releases</a>
+  </nav>
+</footer>
+</body>
+</html>
