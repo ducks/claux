@@ -286,3 +286,30 @@ fn model_authored_project_mcp_stays_contained_after_restart() {
     assert!(String::from_utf8_lossy(&output.stdout)
         .contains("restarted project MCP servers remain contained"));
 }
+
+#[test]
+fn check_only_cannot_modify_retained_artifacts_even_in_temp() {
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let original = root.path().join("original");
+    std::fs::write(&original, "untouched").unwrap();
+    let run = |path: &std::path::Path, script: &str| {
+        Command::new(env!("CARGO_BIN_EXE_claux"))
+            .current_dir(&scratch)
+            .args(["__sandbox-exec", "--check-only", "--workspace"])
+            .arg(path)
+            .args(["--command", script])
+            .output()
+            .unwrap()
+    };
+    assert!(run(&scratch, "printf ok > output").status.success());
+    assert!(!run(&scratch, "printf changed > ../original")
+        .status
+        .success());
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "untouched");
+    assert_eq!(
+        run(&root.path().join("missing"), "exit 1").status.code(),
+        Some(125)
+    );
+}

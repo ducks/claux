@@ -81,10 +81,15 @@ async fn run() -> Result<std::process::ExitCode> {
         workspace,
         command,
         inherit_env,
+        check_only,
     }) = &args.command
     {
-        return command_sandbox::run_helper(workspace, command, inherit_env)
-            .map(|()| ExitCode::SUCCESS);
+        let result = command_sandbox::run_helper(workspace, command, inherit_env, *check_only);
+        if *check_only && result.is_err() {
+            // Reserve an infrastructure exit distinct from expected test failures.
+            return Ok(ExitCode::from(125));
+        }
+        return result.map(|()| ExitCode::SUCCESS);
     }
     if matches!(args.command, Some(cli::CliCommand::SandboxProbe)) {
         return command_sandbox::run_probe().map(|()| ExitCode::SUCCESS);

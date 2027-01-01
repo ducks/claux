@@ -292,6 +292,8 @@ pub struct Config {
     #[serde(skip)]
     pub managed_read_only: bool,
     #[serde(skip)]
+    pub(crate) objective_access: Option<crate::tools::ObjectiveAccess>,
+    #[serde(skip)]
     pub transport_overrides: TransportOverrides,
     #[serde(default = "default_model")]
     pub model: String,
@@ -584,6 +586,7 @@ impl Default for Config {
         Self {
             config_source: None,
             managed_read_only: false,
+            objective_access: None,
             transport_overrides: TransportOverrides::default(),
             model: default_model(),
             models: Vec::new(),

@@ -100,10 +100,17 @@ pub fn check_workspace(saved: &str) -> Result<()> {
 pub fn create_session_with_model(
     resolved: &ResolvedModel,
 ) -> Result<(String, PathBuf, std::fs::File)> {
+    create_session_at(resolved, &std::env::current_dir()?)
+}
+
+pub(crate) fn create_session_at(
+    resolved: &ResolvedModel,
+    cwd: &Path,
+) -> Result<(String, PathBuf, std::fs::File)> {
     let id = new_session_id();
     let db = get_db()?;
     let writer = db.lock_session(&id)?;
-    db.create_session_with_binding(&id, &resolved.binding, None, None)?;
+    db.create_bound_session_at(&id, &resolved.binding, None, None, cwd)?;
     Ok((id.clone(), PathBuf::from(format!("sqlite://{id}")), writer))
 }
 
