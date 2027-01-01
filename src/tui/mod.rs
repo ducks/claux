@@ -153,6 +153,7 @@ pub async fn run(
                         let archive = db.get_archive(&session_id)?;
                         engine.set_messages(crate::session::repair_history(messages));
                         engine.set_archive(archive);
+                        engine.enable_artifacts(db.clone(), session_id.clone())?;
                         engine.prepare_context_estimate(&shutdown.token).await?;
                         active_session = Some(session_id.clone());
                         next_action = chat::run(

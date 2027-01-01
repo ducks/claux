@@ -49,6 +49,11 @@ pub async fn run(
         }
     };
 
+    engine.enable_artifacts(
+        session::get_db()?,
+        session::extract_session_id(&session_path),
+    )?;
+
     // Persistent stdin reader. Exits on EOF (Ctrl+D) or when the receiver
     // is dropped; the closed channel is the REPL's exit signal.
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
@@ -131,6 +136,7 @@ pub async fn run(
         // Check for slash commands
         if let Some(result) = commands::parse_command(trimmed, commands::Surface::Repl) {
             match result {
+                CommandResult::Artifacts(args) => println!("{}", engine.artifact_command(&args)),
                 CommandResult::Text(ref text) if text == "__cost__" => {
                     println!("{}", commands::format_cost(&engine));
                 }
@@ -159,8 +165,25 @@ pub async fn run(
                         Err(error) => eprintln!("Verification: {error}"),
                     }
                 }
-                CommandResult::Async(commands::AsyncCommand::Resume(Some(ref prefix))) => {
-                    match session::find_session(prefix)? {
+                switch @ (CommandResult::Async(commands::AsyncCommand::Resume(Some(_)))
+                | CommandResult::Fork { .. }) => {
+                    let prefix = match switch {
+                        CommandResult::Async(commands::AsyncCommand::Resume(Some(id))) => id,
+                        CommandResult::Fork { edit, args } => {
+                            match engine.fork_context(edit, &args) {
+                                Ok(id) => {
+                                    println!("Created fork {id}. Files unchanged. Send a prompt to continue.");
+                                    id
+                                }
+                                Err(error) => {
+                                    eprintln!("Cannot fork: {error}");
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    match session::find_session(&prefix)? {
                         Some((sid, path)) => {
                             if path == session_path {
                                 println!("Already in session {sid}");
@@ -192,6 +215,7 @@ pub async fn run(
                                     )
                                     .await?;
                                 resumed_engine.set_archive(session::load_archive(&path)?);
+                                resumed_engine.enable_artifacts(session::get_db()?, sid.clone())?;
                                 Ok::<_, anyhow::Error>((resumed_engine, lock))
                             }
                             .await;
@@ -253,6 +277,10 @@ pub async fn run(
                                     )
                                     .await?;
                                 next_engine.set_archive(engine.archive().to_vec());
+                                next_engine.enable_artifacts(
+                                    session::get_db()?,
+                                    session::extract_session_id(&session_path),
+                                )?;
                                 Ok::<_, anyhow::Error>(next_engine)
                             }
                             .await;

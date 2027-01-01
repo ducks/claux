@@ -1,4 +1,5 @@
 pub(crate) mod agent;
+pub(crate) mod artifact;
 mod bash;
 mod criteria;
 mod edit;
@@ -97,6 +98,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     tools: Vec<Box<dyn Tool>>,
     task_report: Option<task_report::SharedReport>,
+    pub artifacts: Option<artifact::Store>,
     pub jobs: Arc<jobs::JobManager>,
     command_sandbox: Arc<CommandSandbox>,
     live_mcp: Option<(
@@ -223,6 +225,7 @@ impl ToolRegistry {
             command_sandbox,
             live_mcp: None,
             task_report: None,
+            artifacts: None,
         }
     }
 
@@ -252,6 +255,7 @@ impl ToolRegistry {
             command_sandbox,
             live_mcp: None,
             task_report: None,
+            artifacts: None,
         }
     }
 
@@ -398,7 +402,10 @@ impl ToolRegistry {
     }
 
     /// Clear conversation-scoped state held by registered tools.
-    pub fn reset_session(&self) {
+    pub fn reset_session(&mut self) {
+        if self.artifacts.take().is_some() {
+            self.tools.retain(|t| t.name() != "Artifact");
+        }
         self.jobs.reset();
         for tool in &self.tools {
             tool.reset_session();

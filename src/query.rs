@@ -839,7 +839,12 @@ impl Engine {
         self.verification.reset();
         self.provider.reset_session();
         self.permissions.reset_session();
+        let had_artifacts = self.tools.artifacts.is_some();
         self.tools.reset_session();
+        if had_artifacts {
+            self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
+        }
+        self.pending_images.clear();
         self.cost.reset_usage();
         self.steering
             .lock()
@@ -2707,10 +2712,28 @@ impl Engine {
                 report.parent_tool_use_id = id.clone();
                 self.cost.merge(&report.cost);
             }
-            let (content, was_truncated) = compact::truncate_tool_output(&output.content);
-            if was_truncated {
-                tracing::debug!("Truncated tool output for {}", name);
+            if let Some(store) = &self.tools.artifacts {
+                match store.capture(id, name, output.is_error, &output.content) {
+                    Ok(Some((artifact_id, preview))) => {
+                        output.content = preview;
+                        let _ = tx
+                            .send(StreamEvent::Notice(format!(
+                                "Saved {name} output · /artifact {artifact_id}"
+                            )))
+                            .await;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let _ = tx
+                            .send(StreamEvent::Notice(
+                                "Could not save tool output. Using the normal context limit."
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                }
             }
+            let (content, _) = compact::truncate_tool_output(&output.content);
             let images = if output.is_error {
                 Vec::new()
             } else {
@@ -6101,6 +6124,93 @@ mod tests {
             .contains("Preserve the ABI."));
         engine.set_messages(vec![]);
         assert!(engine.inspect_context("summary").contains("No recorded"));
+    }
+
+    #[tokio::test]
+    async fn artifact_fork_and_edit_preserve_parent_and_tool_pairing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&dir.path().join("test.db")).unwrap();
+        db.create_session("original", "test", None, None).unwrap();
+        let mut engine = Engine::for_tests(
+            Box::new(MockProvider),
+            SteeringQueue::default(),
+            PermissionMode::Default,
+        );
+        engine
+            .enable_artifacts(db.clone(), "original".into())
+            .unwrap();
+        let path = dir.path().join("log.txt");
+        std::fs::write(
+            &path,
+            format!(
+                "{}hidden-marker\n{}",
+                "line\n".repeat(800),
+                "tail\n".repeat(800)
+            ),
+        )
+        .unwrap();
+        let input = serde_json::json!({"file_path":path});
+        engine.append_message(Message::user("initial question"));
+        engine.append_message(Message::assistant_blocks(vec![ContentBlock::ToolUse {
+            id: "call".into(),
+            name: "Read".into(),
+            input: input.clone(),
+        }]));
+        let (tx, _rx) = mpsc::channel(64);
+        let (results, _) = engine
+            .execute_tool_batch(
+                &[("call".into(), "Read".into(), input)],
+                &tx,
+                true,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        let ContentBlock::ToolResult { content, .. } = &results[0] else {
+            panic!()
+        };
+        let key = content
+            .strip_prefix("[Artifact ")
+            .unwrap()
+            .split_once(']')
+            .unwrap()
+            .0
+            .to_owned();
+        assert!(!content.contains("hidden-marker"));
+        assert!(engine
+            .artifact_command(&format!("{key} find hidden-marker"))
+            .contains("hidden-marker"));
+        engine.append_message(Message::tool_results(results));
+        engine.append_message(Message::assistant_text("later answer"));
+        assert!(engine.fork_context(false, "2").is_err());
+        assert!(engine.fork_context(true, "3 change").is_err());
+        assert!(engine.fork_context(true, "4 change").is_err());
+        let branch = engine.fork_context(false, "3").unwrap();
+        assert_eq!(db.get_messages(&branch).unwrap().len(), 3);
+        assert!(db
+            .artifact(&branch, &key)
+            .unwrap()
+            .contains("hidden-marker"));
+        let edited = engine.fork_context(true, "1 corrected question").unwrap();
+        assert_eq!(
+            db.get_messages(&edited).unwrap()[0].review_text(),
+            "corrected question"
+        );
+        assert_eq!(db.get_archive(&edited).unwrap().len(), 1);
+        assert!(db.artifact(&edited, &key).is_err());
+        assert_eq!(db.get_messages("original").unwrap().len(), 4);
+        assert_eq!(
+            db.get_archive("original").unwrap()[0].message.review_text(),
+            "initial question"
+        );
+        engine.set_messages(vec![]);
+        assert!(!engine
+            .tools
+            .definitions()
+            .iter()
+            .any(|d| d.name == "Artifact"));
+        assert!(engine
+            .artifact_command(&key)
+            .contains("interactive session"));
     }
 
     #[test]

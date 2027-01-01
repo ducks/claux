@@ -770,6 +770,16 @@ async fn run_session(
     );
 
     app.restore_history(engine);
+    if db
+        .get_session(session_id)?
+        .and_then(|s| s.name)
+        .is_some_and(|name| name.starts_with("Fork of "))
+    {
+        app.add_message(
+            "system",
+            &format!("Fork session {session_id}. Files unchanged by the fork."),
+        );
+    }
 
     if recovered > 0 {
         app.add_message("system", &format!("Recovered {recovered} unreadable message(s) as placeholders. Original rows remain in the database."));
@@ -914,6 +924,13 @@ async fn run_session(
                     CommandResult::Text(ref text) if text == "__cost__" => {
                         app.add_message("system", &commands::format_cost(engine));
                     }
+                    CommandResult::Artifacts(args) => {
+                        app.add_message("system", &engine.artifact_command(&args))
+                    }
+                    CommandResult::Fork { edit, args } => match engine.fork_context(edit, &args) {
+                        Ok(session_id) => return Ok(Action::Chat { session_id }),
+                        Err(error) => app.add_message("error", &format!("Cannot fork: {error}")),
+                    },
                     CommandResult::Context(args) => {
                         app.add_message("system", &engine.inspect_context(&args));
                     }

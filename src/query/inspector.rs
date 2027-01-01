@@ -266,3 +266,92 @@ impl Engine {
         }
     }
 }
+
+impl Engine {
+    pub(crate) fn enable_artifacts(&mut self, db: crate::db::Db, session: String) -> Result<()> {
+        let store = crate::tools::artifact::Store { db, session };
+        self.tools.add_tools(vec![Box::new(store.clone())])?;
+        self.tools.artifacts = Some(store);
+        self.fixed_context_overhead = Self::estimate_tool_overhead(&self.tools);
+        self.last_request_usage = None;
+        Ok(())
+    }
+
+    pub(crate) fn artifact_command(&self, args: &str) -> String {
+        match &self.tools.artifacts {
+            Some(store) => store
+                .command(args)
+                .unwrap_or_else(|error| error.to_string()),
+            None => "Artifacts require an interactive session.".into(),
+        }
+    }
+
+    pub(crate) fn fork_context(&self, edit: bool, args: &str) -> Result<String> {
+        let store = self
+            .tools
+            .artifacts
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Forking requires an interactive session"))?;
+        ensure!(
+            self.pending_images.is_empty(),
+            "Send queued images before switching sessions."
+        );
+        ensure!(
+            !self
+                .jobs()
+                .snapshots()
+                .iter()
+                .any(|job| job.status.active()),
+            "Wait for or cancel background jobs before forking."
+        );
+        let (end, replacement) = if edit {
+            let (index, text) = args
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| anyhow::anyhow!("Usage: /edit N replacement text"))?;
+            ensure!(!text.trim().is_empty(), "Supply replacement text");
+            (number(index)?, Some(text.trim()))
+        } else {
+            (
+                if args.is_empty() {
+                    self.messages.len()
+                } else {
+                    number(args)?
+                },
+                None,
+            )
+        };
+        ensure!(
+            end > 0 && end <= self.messages.len(),
+            "Choose a message from /context messages."
+        );
+        let mut messages = self.messages[..end].to_vec();
+        let last = messages.last_mut().unwrap();
+        ensure!(
+            !matches!(&last.content,MessageContent::Blocks(blocks) if blocks.iter().any(|b| matches!(b,ContentBlock::ToolUse{..}))),
+            "Fork after the tool results to keep the batch paired."
+        );
+        if let Some(text) = replacement {
+            ensure!(
+                last.origin.is_none() && compact::is_user_request(last),
+                "Choose an ordinary user message from /context messages."
+            );
+            let text = safe(text.to_owned());
+            ensure!(!text.trim().is_empty(), "Supply visible replacement text");
+            match &mut last.content {
+                MessageContent::Text(t) => *t = text,
+                MessageContent::Blocks(blocks) => {
+                    blocks.retain(|b| matches!(b, ContentBlock::Image { .. }));
+                    blocks.insert(0, ContentBlock::Text { text });
+                }
+            }
+        }
+        // A failed parent save must never switch away from the only good copy.
+        store.db.save_conversation(
+            &store.session,
+            self.messages(),
+            self.model_binding(),
+            self.archive(),
+        )?;
+        store.db.fork_session(&store.session, &messages)
+    }
+}
