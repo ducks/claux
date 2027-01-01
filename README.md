@@ -765,6 +765,26 @@ Append a page number to a view, for example `/context show 3 2`. The inspector l
 
 Use `/pin Preserve the public API` to keep an instruction at the front of the session as a user message. Pins count toward the context budget and stay outside the summarizer. Each session allows up to 16 pins of up to 4,096 bytes each, together limited to 4,096 estimated tokens or one eighth of the model window, whichever is smaller. Use `/pin` to list them and `/unpin 1` to remove the first one. Removing a pin leaves its original archive entry and any later references intact.
 
+### Saved tool results
+
+In interactive chat, Claux saves captured text over 8 KiB in the session database and sends a short head and tail preview with an artifact ID to the model. Both you and the model can retrieve pages or matching lines. Inspection commands stay local. Model requests use the read-only `Artifact` tool under the usual permission rules.
+
+| Command | Result |
+| --- | --- |
+| `/artifacts` | List saved results, newest first, with tool, status and byte count |
+| `/artifact ID 2` | Read the second page of captured text |
+| `/artifact ID find timeout` | Find literal, case-sensitive matches with original line numbers and nearby text |
+| `/artifact ID table failed` | Filter a table of log lines or a JSON array of objects |
+| `/artifact ID 2 table failed` | Show the next 12 matching rows, keeping original row numbers |
+
+Table cells are abbreviated and JSON tables show up to five columns. Use raw pages for full values. Claux keeps the newest 64 results within a 16 MiB budget per session. Each artifact holds up to 1 MiB, with an explicit omission marker for larger results. Tool-specific capture limits still apply. Results survive compaction and resume. Deleting the session deletes its artifacts. Treat the database as sensitive because captured outputs can contain private project data. One-shot runs retain their existing output limits.
+
+### Forking and editing a conversation
+
+Use `/context messages` to find active message numbers. `/fork` opens a new session with the active conversation. `/fork 6` keeps messages through number 6, including that message. Choose the result after a tool call so the pair stays together. `/edit 3 Preserve the public API` opens a fork through user message 3, replaces its text, and keeps its attachments. Send a follow-up to continue. Neither command calls the model or rolls back workspace changes.
+
+The fork starts its own archive from the selected messages and copies only available artifacts referenced by retained tool results. The original session and its complete archive remain available via `/resume`. Finish background jobs and send queued images before forking.
+
 ### Conversation compaction and archives
 
 Auto-compaction budgets the incoming prompt, system prompt, tool schemas, and
@@ -803,7 +823,7 @@ claux archive <session-id-or-prefix>
 
 One-shot `--transcript` artifacts include an `archive` field alongside the active
 `messages` and tool trace. Tool outputs are still capped before entering model
-history and the archive; archiving does not recover truncated output.
+history and the archive. Interactive previews link to separately stored artifacts while available.
 
 In one-shot mode, `SIGINT` and `SIGTERM` cancel the active provider request or
 tool, pair interrupted tool calls with results, and write the partial
@@ -826,6 +846,9 @@ accordingly.
 | `/context [view]` | [Inspect active context, summaries, and history](#inspecting-and-pinning-context) |
 | `/pin [instruction]` | Pin an instruction or list session pins |
 | `/unpin N` | Remove pin N from active context |
+| `/artifacts` · `/artifact ID` | [Browse, search or filter saved tool results](#saved-tool-results) |
+| `/fork [N]` | [Branch from active history](#forking-and-editing-a-conversation) |
+| `/edit N text` | Replace a user message in a new fork |
 | `/diff` | Show file changes made by the last turn |
 | `/undo-turn` | Safely undo the last turn's file changes |
 | `/image <path>` | Attach an image to the next prompt (repeatable) |

@@ -72,6 +72,27 @@ pub const COMMANDS: &[CommandSpec] = &[
         tui_only: false,
     },
     CommandSpec {
+        name: "/artifacts",
+        aliases: &["/artifact"],
+        summary: "List or inspect saved tool results",
+        arg: Some("ID [page] [find TEXT | table [filter]]"),
+        tui_only: false,
+    },
+    CommandSpec {
+        name: "/fork",
+        aliases: &[],
+        summary: "Continue in a new session through message N",
+        arg: Some("N"),
+        tui_only: false,
+    },
+    CommandSpec {
+        name: "/edit",
+        aliases: &[],
+        summary: "Fork at a user message and replace its text",
+        arg: Some("N text"),
+        tui_only: false,
+    },
+    CommandSpec {
         name: "/pin",
         aliases: &[],
         summary: "Keep a user instruction across compaction",
@@ -247,6 +268,11 @@ pub enum CommandResult {
     /// Print text to the user
     Text(String),
     Context(String),
+    Artifacts(String),
+    Fork {
+        edit: bool,
+        args: String,
+    },
     /// Clear the display without changing the conversation context
     Clear,
     /// Exit the REPL
@@ -311,6 +337,8 @@ pub fn parse_command(input: &str, surface: Surface) -> Option<CommandResult> {
         "/clear" => Some(CommandResult::Clear),
         "/compact" => Some(CommandResult::Async(AsyncCommand::Compact)),
         "/auto" => Some(CommandResult::Async(AsyncCommand::Auto)),
+        "/artifacts" => Some(CommandResult::Artifacts(args.to_owned())),
+        "/fork" | "/edit" => Some(CommandResult::Fork{edit:cmd=="/edit", args:args.to_owned()}),
         "/context" => Some(CommandResult::Context(args.to_owned())),
         "/pin" if args.is_empty() => Some(CommandResult::Context("pins".into())),
         "/pin" => Some(CommandResult::Async(AsyncCommand::Pin(args.to_owned()))),

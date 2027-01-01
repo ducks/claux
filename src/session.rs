@@ -80,7 +80,7 @@ pub(crate) fn write_recovery(
 }
 
 /// Get the database instance (lazy initialization).
-fn get_db() -> Result<Db> {
+pub(crate) fn get_db() -> Result<Db> {
     let path = db_path()?;
     Db::open(&path).context("Failed to open session database")
 }

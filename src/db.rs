@@ -5,6 +5,8 @@
 //! - Session metadata, working directory, and last-active ordering
 //! - Incremental active-context snapshots and an immutable conversation archive
 
+mod artifacts;
+
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::PathBuf;
@@ -14,6 +16,7 @@ use crate::api::Message;
 use crate::config::ModelBinding;
 
 /// Database wrapper with connection pooling.
+#[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
@@ -141,6 +144,18 @@ impl Db {
             Err(e) if e.to_string().contains("duplicate column") => {}
             Err(e) => return Err(e.into()),
         }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tool_artifacts (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                id TEXT NOT NULL,
+                call_id TEXT NOT NULL,
+                tool TEXT NOT NULL,
+                failed INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                UNIQUE(session_id, id)
+            );",
+        )?;
 
         let migration = conn.unchecked_transaction()?;
         migration.execute_batch(
@@ -378,7 +393,19 @@ impl Db {
     ) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
+        Self::write_conversation(&tx, session_id, messages, binding, archive)?;
+        tx.commit()?;
+        drop(conn);
+        self.secure_files()
+    }
 
+    fn write_conversation(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        messages: &[Message],
+        binding: Option<&ModelBinding>,
+        archive: &[crate::session::ArchivedMessage],
+    ) -> Result<()> {
         {
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO conversation_archive
@@ -469,9 +496,6 @@ impl Db {
             )?;
         }
 
-        tx.commit()?;
-        drop(conn);
-        self.secure_files()?;
         Ok(())
     }
 
