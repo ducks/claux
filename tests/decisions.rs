@@ -152,7 +152,7 @@ fn custom_destinations_never_inherit_default_auth() {
 }
 
 #[test]
-fn cli_starts_with_windows_default_stack() {
+fn cli_starts_on_windows_or_with_small_linux_stack() {
     // A stack overflow can terminate the process before clap even sees the
     // arguments. Run a separate process so the test can report its exit code.
     let binary = env!("CARGO_BIN_EXE_claux");
