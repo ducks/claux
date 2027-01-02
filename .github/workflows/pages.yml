@@ -30,6 +30,11 @@ jobs:
           ATKINSON_HYPERLEGIBLE_BOLD_WOFF2: ${{ secrets.ATKINSON_HYPERLEGIBLE_BOLD_WOFF2 }}
           BERKELEY_MONO_REGULAR_WOFF2: ${{ secrets.BERKELEY_MONO_REGULAR_WOFF2 }}
         run: nix-shell site/shell.nix --run 'make site-check'
+      - uses: ducks/generalpurpose.design/analytics@4c8620a5da77fcbe4e630ec762e6284721598c8b
+        with:
+          directory: site/public
+          hostname: claux.getmoist.dev
+      - run: python3 site/check.py --production
       - uses: actions/upload-pages-artifact@v4
         with:
           path: site/public

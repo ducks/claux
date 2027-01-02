@@ -27,7 +27,16 @@ itself on main. It also supports manual runs on main. The five webfonts are
 base64-encoded GitHub Actions secrets named after their uppercase filenames
 with dots and hyphens replaced by underscores. The build verifies these and
 the tracked production artwork against `site/assets.sha256` before publishing
-to https://claux.getmoist.dev/. No analytics endpoint is configured.
+to https://claux.getmoist.dev/. The pinned GPD analytics action adds the GoatCounter
+loader to the six public pages after the offline build. The workflow runs
+`python3 site/check.py --production` before upload. Local builds and the 404
+page omit the loader. It runs only on the exact production HTTPS origin and
+prefixes paths with the hostname for the shared Moist dashboard.
+
+Before rollout, register `claux.getmoist.dev` in Moist’s `data/analytics.json`
+and deploy both hostname checks in Pond’s `services/caddy.nix`. Follow the
+[Moist analytics guide](https://github.com/ducks/getmoist.dev/blob/main/docs/analytics.md)
+for intercepted browser checks.
 
 The custom domain uses a CNAME from `claux.getmoist.dev` to `ducks.github.io`.
 GitHub Pages manages the certificate and enforces HTTPS. After deployment,
