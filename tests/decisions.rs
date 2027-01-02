@@ -150,3 +150,25 @@ fn custom_destinations_never_inherit_default_auth() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--api-key-env"));
 }
+
+#[test]
+fn cli_starts_on_windows_or_with_small_linux_stack() {
+    // A stack overflow can terminate the process before clap even sees the
+    // arguments. Run a separate process so the test can report its exit code.
+    let binary = env!("CARGO_BIN_EXE_claux");
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("bash");
+        command.args([
+            "-c",
+            r#"ulimit -c 0 && ulimit -s 1024 && exec "$0" "$@""#,
+            binary,
+        ]);
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = Command::new(binary);
+    let output = command.arg("--version").output().unwrap();
+    assert!(output.status.success(), "CLI startup failed: {output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains(env!("CARGO_PKG_VERSION")));
+}
