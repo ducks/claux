@@ -52,7 +52,9 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
-    match run().await {
+    // Keep the CLI dispatch future off the runtime stack. Windows executables
+    // reserve 1 MiB for the main thread, including in unoptimized test builds.
+    match Box::pin(run()).await {
         Ok(code) => code,
         Err(error) => {
             use std::io::Write;
