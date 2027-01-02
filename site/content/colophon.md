@@ -13,6 +13,8 @@ Flyrail Extra Wide sets the Claux wordmark. Vault Alarm Regular sets headings an
 
 ## The build
 
-Zola renders six static pages. The browser handles theme preferences and copying commands locally. The site loads its fonts from the same origin and uses no analytics.
+Zola renders six static pages. The browser handles theme preferences and copying commands locally. The site serves its own fonts.
+
+The public site uses Moist’s self-hosted GoatCounter to count page views, referral sources and countries. It uses no analytics cookies and does not track individual sessions.
 
 [Claux source](https://github.com/ducks/claux) is available under the MIT license. Typeface and artwork rights are separate.
