@@ -260,11 +260,18 @@ fn policy_rank(policy: BashFilesystemPolicy) -> u8 {
 
 #[derive(Clone, Debug)]
 pub struct CommandSandbox {
+    check_only: bool,
     effective_policy: BashFilesystemPolicy,
     workspace_root: PathBuf,
 }
 
 impl CommandSandbox {
+    pub(crate) fn isolated_check(root: &Path) -> Result<Self> {
+        let mut sandbox = Self::new(BashFilesystemPolicy::WorkspaceWrite, root)?;
+        sandbox.check_only = true;
+        Ok(sandbox)
+    }
+
     pub fn new(policy: BashFilesystemPolicy, workspace_root: impl AsRef<Path>) -> Result<Self> {
         Self::new_with_availability(policy, workspace_root, landlock_availability())
     }
@@ -301,6 +308,7 @@ impl CommandSandbox {
         Ok(Self {
             effective_policy: diagnostic.effective_policy,
             workspace_root,
+            check_only: false,
         })
     }
 
@@ -339,6 +347,11 @@ impl CommandSandbox {
             let mut command = Command::new(executable);
             sanitize_command_environment(&mut command);
             command.arg("__sandbox-exec");
+            if self.check_only {
+                command
+                    .arg("--check-only")
+                    .current_dir(&self.workspace_root);
+            }
             // Only names cross the command line. The values were filtered
             // above and the helper clears its environment again before exec.
             let names: Vec<_> = command
@@ -361,6 +374,10 @@ impl CommandSandbox {
         sanitize_command_environment(&mut command);
         command.arg("-c").arg(shell_command);
         Ok(command)
+    }
+
+    pub(crate) fn is_check_only(&self) -> bool {
+        self.check_only
     }
 
     pub(crate) fn uses_workspace_write(&self) -> bool {
@@ -505,8 +522,9 @@ pub fn run_helper(
     workspace_root: &Path,
     shell_command: &str,
     inherit_env: &[String],
+    check_only: bool,
 ) -> Result<()> {
-    apply_landlock(workspace_root)?;
+    apply_landlock(workspace_root, check_only)?;
 
     use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new("sh");
@@ -522,7 +540,7 @@ pub fn run_helper(
 
 #[cfg(target_os = "linux")]
 pub fn run_probe() -> Result<()> {
-    apply_landlock(&std::env::current_dir()?)
+    apply_landlock(&std::env::current_dir()?, false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -530,6 +548,7 @@ pub fn run_helper(
     _workspace_root: &Path,
     _shell_command: &str,
     _inherit_env: &[String],
+    _check_only: bool,
 ) -> Result<()> {
     bail!("bash workspace-write sandboxing is currently only supported on Linux")
 }
@@ -540,7 +559,7 @@ pub fn run_probe() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_landlock(workspace_root: &Path) -> Result<()> {
+fn apply_landlock(workspace_root: &Path, check_only: bool) -> Result<()> {
     use landlock::{
         Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr, ABI,
     };
@@ -564,7 +583,13 @@ fn apply_landlock(workspace_root: &Path) -> Result<()> {
         .add_rules(landlock::path_beneath_rules(&["/"], access_ro))?
         .no_new_privs(true);
 
-    let writable_roots = writable_roots(&workspace_root);
+    // Objective checks get a scratch copy. Shared temp directories may
+    // contain the source, immutable artifacts or authorization records.
+    let writable_roots = if check_only {
+        vec![workspace_root, PathBuf::from("/dev/null")]
+    } else {
+        writable_roots(&workspace_root)
+    };
     ruleset = ruleset.add_rules(landlock::path_beneath_rules(&writable_roots, access_rw))?;
 
     let status = ruleset.restrict_self()?;

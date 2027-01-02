@@ -320,6 +320,8 @@ impl BashTool {
             is_error = true;
         }
 
+        let incomplete_check =
+            self.sandbox.is_check_only() && (output_abandoned || !matches!(cleanup, Ok(false)));
         if let Err(error) = cleanup {
             if !content.is_empty() {
                 content.push('\n');
@@ -339,7 +341,7 @@ impl BashTool {
         }
 
         let code = match outcome {
-            Outcome::Finished(Ok(status)) => status.code(),
+            Outcome::Finished(Ok(status)) if !incomplete_check => status.code(),
             _ => None,
         };
         Ok((

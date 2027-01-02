@@ -95,8 +95,16 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// Narrow model access for a single objective stage.
+#[derive(Clone)]
+pub(crate) enum ObjectiveAccess {
+    Implement(Vec<String>),
+    Verify(std::path::PathBuf),
+}
+
 /// Registry holding all available tools.
 pub struct ToolRegistry {
+    objective: Option<ObjectiveAccess>,
     tools: Vec<Box<dyn Tool>>,
     discovery: discovery::Catalog,
     recall: bool,
@@ -132,14 +140,23 @@ impl ToolRegistry {
         &self,
         command: &str,
         cancel: CancellationToken,
+        workspace: Option<&std::path::Path>,
     ) -> Result<(ToolOutput, Option<i32>)> {
-        anyhow::ensure!(
-            self.tools
-                .iter()
-                .any(|t| t.name() == "Bash" && t.mcp_server().is_none()),
-            "Bash unavailable"
-        );
-        let (mut output, code) = bash::BashTool::new(self.command_sandbox.clone())
+        let sandbox = match (&self.objective, workspace) {
+            (Some(ObjectiveAccess::Verify(_)), Some(root)) => {
+                Arc::new(CommandSandbox::isolated_check(root)?)
+            }
+            (None, None)
+                if self
+                    .tools
+                    .iter()
+                    .any(|t| t.name() == "Bash" && t.mcp_server().is_none()) =>
+            {
+                self.command_sandbox.clone()
+            }
+            _ => anyhow::bail!("Bash unavailable"),
+        };
+        let (mut output, code) = bash::BashTool::new(sandbox)
             .foreground(command, 120_000, cancel, None)
             .await?;
         crate::secrets::current().scrub(&mut output.content);
@@ -150,7 +167,19 @@ impl ToolRegistry {
         config: &crate::config::Config,
         resolved: &crate::config::ResolvedModel,
     ) -> Result<()> {
-        if config.managed_read_only {
+        if let Some(access) = &config.objective_access {
+            self.objective = Some(access.clone());
+            self.restricted_worker = true;
+            if let ObjectiveAccess::Verify(baseline) = access {
+                self.tools.clear();
+                self.tools.push(Box::new(read::ReadTool::review(baseline)?));
+            }
+            self.tools.retain(|t| {
+                t.name() == "Read"
+                    || (matches!(access, ObjectiveAccess::Implement(_))
+                        && matches!(t.name(), "Write" | "Edit"))
+            });
+        } else if config.managed_read_only {
             self.restricted_worker = true;
             self.tools
                 .retain(|tool| matches!(tool.name(), "Read" | "Glob" | "Grep" | "WebFetch"));
@@ -166,8 +195,10 @@ impl ToolRegistry {
     pub(crate) fn enable_task_report(&mut self) {
         if self.task_report.is_none() {
             let slot = Arc::new(std::sync::Mutex::new(task_report::ReportSlot::default()));
-            self.tools
-                .push(Box::new(task_report::TaskReportTool(slot.clone())));
+            self.tools.push(Box::new(task_report::TaskReportTool(
+                slot.clone(),
+                matches!(self.objective, Some(ObjectiveAccess::Verify(_))),
+            )));
             self.task_report = Some(slot);
         }
     }
@@ -233,6 +264,7 @@ impl ToolRegistry {
             artifacts: None,
             recall: false,
             restricted_worker: false,
+            objective: None,
             discovery: Default::default(),
         }
     }
@@ -266,6 +298,7 @@ impl ToolRegistry {
             artifacts: None,
             recall: false,
             restricted_worker: false,
+            objective: None,
             discovery: Default::default(),
         }
     }
@@ -468,6 +501,18 @@ impl ToolRegistry {
         cancel: CancellationToken,
         progress: Option<tokio::sync::watch::Sender<String>>,
     ) -> ToolOutput {
+        if let Some(ObjectiveAccess::Implement(files)) = &self.objective {
+            if matches!(name, "Edit" | "Write")
+                && !files.iter().any(|file| input["file_path"] == *file)
+            {
+                return ToolOutput {
+                    images: Vec::new(),
+                    sub_agent: None,
+                    content: "Outside objective edit scope".into(),
+                    is_error: true,
+                };
+            }
+        }
         let Some(tool) = self.tools.iter().find(|t| t.name() == name) else {
             let available = self
                 .definitions()

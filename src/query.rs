@@ -2903,6 +2903,16 @@ impl Engine {
         cancel: &tokio_util::sync::CancellationToken,
         chat: Option<&mpsc::Sender<StreamEvent>>,
     ) -> Result<(crate::tools::ToolOutput, Option<i32>)> {
+        self.acceptance_check_at(command, cancel, chat, None).await
+    }
+
+    pub(crate) async fn acceptance_check_at(
+        &mut self,
+        command: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+        chat: Option<&mpsc::Sender<StreamEvent>>,
+        workspace: Option<&std::path::Path>,
+    ) -> Result<(crate::tools::ToolOutput, Option<i32>)> {
         let input = serde_json::json!({"command":command,"timeout":120000});
         if self.permissions.was_declined("Bash", &input) {
             cancel.cancel();
@@ -2925,7 +2935,10 @@ impl Engine {
             !cancel.is_cancelled() && !self.steering_pending(),
             "Cancelled"
         );
-        let result = self.tools.check_command(command, cancel.clone()).await;
+        let result = self
+            .tools
+            .check_command(command, cancel.clone(), workspace)
+            .await;
         self.fire_hook(&HookTrigger::OnToolComplete).await;
         result
     }

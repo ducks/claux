@@ -10,12 +10,22 @@ use super::{interrupted_output, Tool, ToolOutput};
 use crate::sandbox::SandboxPolicy;
 
 pub struct ReadTool {
+    baseline: Option<std::path::PathBuf>,
     sandbox_policy: Arc<SandboxPolicy>,
 }
 
 impl ReadTool {
     pub fn new(sandbox_policy: Arc<SandboxPolicy>) -> Self {
-        Self { sandbox_policy }
+        Self {
+            sandbox_policy,
+            baseline: None,
+        }
+    }
+    pub(super) fn review(baseline: &std::path::Path) -> Result<Self> {
+        Ok(Self {
+            sandbox_policy: Arc::new(SandboxPolicy::workspace_only(std::env::current_dir()?)?),
+            baseline: Some(baseline.to_owned()),
+        })
     }
 }
 
@@ -41,7 +51,7 @@ impl Tool for ReadTool {
     }
 
     fn input_schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "file_path": {
@@ -58,7 +68,16 @@ impl Tool for ReadTool {
                 }
             },
             "required": ["file_path"]
-        })
+        });
+        if self.baseline.is_some() {
+            schema["properties"]["file_path"]["description"] =
+                json!("Exact repository-relative path");
+            schema["properties"]["artifact"] =
+                json!({"type":"string","enum":["baseline","candidate"]});
+            schema["properties"]["limit"]["minimum"] = json!(1);
+            schema["required"] = json!(["file_path", "artifact"]);
+        }
+        schema
     }
 
     fn is_read_only(&self) -> bool {
@@ -78,8 +97,34 @@ impl Tool for ReadTool {
         input: Value,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<ToolOutput> {
-        let params: Params = serde_json::from_value(input)?;
-        let sandbox_policy = self.sandbox_policy.clone();
+        let artifact = input["artifact"].as_str().map(str::to_owned);
+        let mut params: Params = serde_json::from_value(input)?;
+        let mut sandbox_policy = self.sandbox_policy.clone();
+        if let Some(base) = &self.baseline {
+            anyhow::ensure!(
+                !params.file_path.is_empty()
+                    && params
+                        .file_path
+                        .split('/')
+                        .all(|s| !matches!(s, "" | "." | "..")
+                            && !s.starts_with('~')
+                            && !s.contains('\\')),
+                "Use a repository-relative path"
+            );
+            anyhow::ensure!(params.limit != Some(0), "Read at least one line for review");
+            match artifact.as_deref() {
+                Some("baseline") => {
+                    sandbox_policy = Arc::new(SandboxPolicy::workspace_only(base)?);
+                    params.file_path = base
+                        .join(params.file_path)
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("Non-UTF8 path"))?
+                        .into();
+                }
+                Some("candidate") => {}
+                _ => anyhow::bail!("Choose baseline or candidate"),
+            }
+        }
         tokio::task::spawn_blocking(move || read_file(params, cancel, &sandbox_policy)).await?
     }
 }

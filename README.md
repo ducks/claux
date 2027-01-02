@@ -266,8 +266,7 @@ cargo install claux
 cargo install --path .
 ```
 
-Requires Rust 1.88+. The included `shell.nix` uses the latest stable toolchain,
-matching CI.
+Requires Rust 1.88+. Run `nix-shell` for a pinned Rust toolchain, OpenSSL, Git and Make. CI also tests current stable Rust.
 
 [GitHub Releases](https://github.com/ducks/claux/releases/latest) provides
 Linux and Windows x86-64 binaries and checksums. On macOS, use Cargo.
@@ -617,6 +616,10 @@ worker turn; model readiness remains advisory, not proof that tests passed.
 See [structured task reports](docs/structured-task-reports.md).
 
 ## Experimental background tasks
+
+For a bounded change to one through eight files, [persistent objectives](docs/objectives.md) link
+an implementation session to independent baseline-aware verification and an explicit human decision.
+Run `claux task objective --help` to inspect the experimental CLI.
 
 The [managed agent spike](docs/managed-agent-spike.md) adds `claux task` commands
 for detached tasks, isolated worktrees, JSON events, and conversational follow-ups,

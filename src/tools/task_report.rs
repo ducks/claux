@@ -19,11 +19,23 @@ pub(crate) enum State {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct Finding {
+    pub criterion: usize,
+    pub disposition: String,
+    pub observation: String,
+    pub checks: Vec<usize>,
+    pub limitations: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Report {
     pub state: State,
     pub summary: String,
     #[serde(default)]
     pub question: Option<String>,
+    #[serde(default)]
+    pub findings: Option<Vec<Finding>>,
 }
 
 impl Report {
@@ -45,7 +57,11 @@ impl Report {
     }
 
     pub(crate) fn handoff(&self) -> Value {
-        json!({"state":self.state,"summary":self.summary,"question":self.question,"advisory":true})
+        let mut value = json!({"state":self.state,"summary":self.summary,"question":self.question,"advisory":true});
+        if let Some(items) = &self.findings {
+            value["findings"] = json!(items);
+        }
+        value
     }
 }
 
@@ -70,7 +86,7 @@ pub(crate) fn snapshot(slot: &SharedReport) -> Option<Report> {
         .clone()
 }
 
-pub(crate) struct TaskReportTool(pub SharedReport);
+pub(crate) struct TaskReportTool(pub SharedReport, pub bool);
 
 #[async_trait]
 impl Tool for TaskReportTool {
@@ -81,11 +97,22 @@ impl Tool for TaskReportTool {
         "Finish this managed worker turn with a structured handoff. Call alone after all other tools finish. waiting ends this turn; needs_input requires a concrete question; ready_for_review requests review; failed reports a blocker. A successful call ends the turn. This is an advisory model report, not proof of verification, permission, or authority to publish."
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","properties":{
+        let mut schema = json!({"type":"object","properties":{
             "state":{"type":"string","enum":["waiting","needs_input","ready_for_review","failed"]},
             "summary":{"type":"string","minLength":1,"maxLength":8000},
             "question":{"type":["string","null"],"maxLength":2000}
-        },"required":["state","summary"],"additionalProperties":false})
+        },"required":["state","summary"],"additionalProperties":false});
+        if self.1 {
+            schema["properties"]["findings"] = json!({"type":"array","maxItems":16,"items":{
+                "type":"object","additionalProperties":false,"properties":{
+                "criterion":{"type":"integer","minimum":1},
+                "disposition":{"type":"string","enum":["satisfied","not_satisfied","partial","inconclusive"]},
+                "observation":{"type":"string","maxLength":2048},
+                "checks":{"type":"array","items":{"type":"integer","minimum":1},"maxItems":8},
+                "limitations":{"type":"string","maxLength":1024}},
+                "required":["criterion","disposition","observation","checks","limitations"]}});
+        }
+        schema
     }
     fn is_read_only(&self) -> bool {
         true
@@ -105,6 +132,16 @@ impl Tool for TaskReportTool {
         }
         let report: Report = serde_json::from_value(input)?;
         report.validate()?;
+        if let Some(items) = &report.findings {
+            ensure!(
+                self.1
+                    && items.len() <= 16
+                    && items.iter().all(|i| i.observation.len() <= 2048
+                        && i.limitations.len() <= 1024
+                        && i.checks.len() <= 8),
+                "Invalid review findings"
+            );
+        }
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
             slot.standalone,
@@ -125,7 +162,7 @@ mod tests {
     #[tokio::test]
     async fn validates_fields_and_refuses_forged_verification() {
         let slot = Arc::new(Mutex::new(ReportSlot::default()));
-        let tool = TaskReportTool(slot.clone());
+        let tool = TaskReportTool(slot.clone(), false);
         for input in [
             json!({"state":"success","summary":"done"}),
             json!({"state":"waiting","summary":" "}),
@@ -155,7 +192,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_mixed_and_reset_reports_are_not_retained() {
         let slot = Arc::new(Mutex::new(ReportSlot::default()));
-        let tool = TaskReportTool(slot.clone());
+        let tool = TaskReportTool(slot.clone(), false);
         let input = json!({"state":"waiting","summary":"done"});
         prepare(&slot, false);
         assert!(tool

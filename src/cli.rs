@@ -255,10 +255,12 @@ pub enum CliCommand {
     #[command(name = "__sandbox-exec", hide = true)]
     SandboxExec {
         #[arg(long)]
+        check_only: bool,
+        #[arg(long)]
         inherit_env: Vec<String>,
         #[arg(long)]
         workspace: PathBuf,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         command: String,
     },
     /// Internal entry point used to verify Landlock enforcement.

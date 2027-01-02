@@ -13,10 +13,16 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{cli, config, query::StreamEvent, session};
+mod objective;
 pub(crate) mod verification;
 
 #[derive(Subcommand)]
 pub enum TaskCommand {
+    /// Bounded implementation and evidence-bound review
+    Objective {
+        #[command(subcommand)]
+        command: objective::Operation,
+    },
     /// Start an experimental background task; prints a JSON task record
     Start {
         prompt: String,
@@ -81,6 +87,8 @@ pub enum TaskCommand {
 
 #[derive(Serialize, Deserialize)]
 struct Task {
+    #[serde(default)]
+    objective: Option<objective::Stage>,
     #[serde(default)]
     acceptance: Option<verification::Plan>,
     schema_version: u8,
@@ -278,6 +286,8 @@ fn status(dir: &Path) -> Result<Value> {
         && !starting
         && (claimed || matches!(state["status"].as_str(), Some("starting" | "running")));
     Ok(json!({"schema_version":1, "id":task.id, "cwd":task.cwd,
+        "objective_id":task.objective.as_ref().map(|s| &s.objective_id),
+        "failure_step":state.get("failure_step"),
         "model":task.binding.model, "branch":task.branch,
         "session":task.session, "worker_active":active,
         "status":if interrupted { json!("interrupted") } else {state["status"].clone()},
@@ -285,7 +295,7 @@ fn status(dir: &Path) -> Result<Value> {
         "inputs":inputs.iter().map(|i| json!({"id":i.id,"phase":i.phase})).collect::<Vec<_>>(),
         "stage":if interrupted { json!("interrupted") }
             else if active || starting { json!("working") }
-            else if matches!(state["status"].as_str(), Some("failed" | "cancelled")) {state["status"].clone()}
+            else if matches!(state["status"].as_str(), Some("failed" | "cancelled" | "reserved" | "authorized")) {state["status"].clone()}
             else {report.get("state").cloned().unwrap_or(json!("waiting"))},
         "artifacts":dir}))
 }
@@ -360,6 +370,14 @@ fn spawn_worker(dir: &Path, id: &str) -> Result<()> {
 
 fn enqueue(dir: &Path, prompt: &str) -> Result<()> {
     ensure!(
+        read_task(dir)?.objective.is_none(),
+        "Objective stages are single-use"
+    );
+    dispatch(dir, prompt)
+}
+
+fn dispatch(dir: &Path, prompt: &str) -> Result<()> {
+    ensure!(
         !prompt.trim().is_empty() && prompt.len() <= 40_000,
         "prompt must contain 1–40000 bytes"
     );
@@ -393,10 +411,18 @@ fn enqueue(dir: &Path, prompt: &str) -> Result<()> {
     if active || state["status"] == "starting" {
         return Ok(());
     }
-    start_queued(dir)
+    launch_queued(dir)
 }
 
 fn start_queued(dir: &Path) -> Result<()> {
+    ensure!(
+        read_task(dir)?.objective.is_none(),
+        "Objective stages cannot be replayed"
+    );
+    launch_queued(dir)
+}
+
+fn launch_queued(dir: &Path) -> Result<()> {
     let inputs = inbox(dir)?;
     ensure!(
         !inputs.iter().any(|i| i.phase == "claimed"),
@@ -505,6 +531,7 @@ pub(crate) fn start_model_task(
     ]);
     let (_, session, _) = session::create_session_with_model(resolved)?;
     let task = Task {
+        objective: None,
         acceptance: None,
         schema_version: 1,
         structured_report: true,
@@ -576,6 +603,7 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
         crate::secrets::load(&args.load_config()?)?;
     }
     match command {
+        TaskCommand::Objective { command } => objective::handle(args, command).await?,
         TaskCommand::Start {
             acceptance,
             auto_verify,
@@ -670,6 +698,7 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
             };
             let (_, session, _) = session::create_session_with_model(&resolved)?;
             let task = Task {
+                objective: None,
                 schema_version: 1,
                 structured_report: *structured_report || acceptance.is_some(),
                 acceptance,
@@ -713,8 +742,12 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                 if state["status"] == "idle" && state["worker_active"] == false {
                     let result: Value =
                         serde_json::from_reader(File::open(dir.join("result.json"))?)?;
-                    state["verification"] =
-                        verification::current(&task.cwd, result["verification"].clone());
+                    state["verification"] = match task.objective.as_ref() {
+                        Some(stage) => {
+                            objective::task_evidence(stage, result["verification"].clone())
+                        }
+                        None => verification::current(&task.cwd, result["verification"].clone()),
+                    };
                 }
             }
             println!("{state}");
@@ -744,6 +777,10 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
             ensure!(
                 status(&dir)?["status"] == "interrupted",
                 "task is not interrupted"
+            );
+            ensure!(
+                read_task(&dir)?.objective.is_none(),
+                "Inspect interrupted objective before starting new work"
             );
             abandon_interrupted(&dir, abandon)?;
             println!("{}", status(&dir)?);
@@ -804,7 +841,11 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                     let mut result: Value =
                         serde_json::from_reader(File::open(dir.join("result.json"))?)?;
                     if let Some(evidence) = result.get_mut("verification") {
-                        *evidence = verification::current(&read_task(&dir)?.cwd, evidence.take());
+                        let task = read_task(&dir)?;
+                        *evidence = match task.objective.as_ref() {
+                            Some(stage) => objective::task_evidence(stage, evidence.take()),
+                            None => verification::current(&task.cwd, evidence.take()),
+                        };
                     }
                     println!("{result}");
                     break;
@@ -842,9 +883,18 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
                         return Ok(());
                     }
                 }
-                if work(&dir).await.is_err() {
+                if let Err(error) = work(&dir).await {
                     let _control = control_lock(&dir)?;
-                    write_json(&dir.join("state.json"), &json!({"status":"failed"}))?;
+                    // Only fixed labels may cross the worker boundary. Provider and
+                    // configuration errors can contain sensitive data.
+                    let step = error
+                        .downcast_ref::<WorkerStep>()
+                        .map(|step| step.0)
+                        .unwrap_or("worker");
+                    write_json(
+                        &dir.join("state.json"),
+                        &json!({"status":"failed","failure_step":step}),
+                    )?;
                     let _ = event(
                         &dir,
                         "failed",
@@ -875,13 +925,27 @@ pub async fn handle(args: &cli::Cli, command: &TaskCommand) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct WorkerStep(&'static str);
+impl std::fmt::Display for WorkerStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 async fn work(dir: &Path) -> Result<()> {
     let _slot = worker_slot(&root()?)?;
     let task = read_task(dir)?;
     std::env::set_current_dir(&task.cwd)?;
     let args = cli::Cli::try_parse_from(&task.options)?;
-    let mut config = args.load_config()?;
-    config.permission_mode = serde_json::from_value(json!(args.permission_mode))?;
+    let mut config = args.load_config().context(WorkerStep("configuration"))?;
+    if let Some(stage) = &task.objective {
+        stage
+            .restrict(&mut config, task.acceptance.is_some())
+            .context(WorkerStep("policy"))?;
+    } else {
+        config.permission_mode = serde_json::from_value(json!(args.permission_mode))?;
+    }
     if let Some(restrictions) = &task.model_restrictions {
         ensure!(
             !config
@@ -916,7 +980,13 @@ async fn work(dir: &Path) -> Result<()> {
         meta.model_binding.as_ref() == Some(&task.binding),
         "Task session binding changed. Create a new task."
     );
-    let resolved = config.resolve_binding(&task.binding)?;
+    ensure!(
+        task.objective.is_none() || messages.is_empty(),
+        "Objective stages require a fresh session"
+    );
+    let resolved = config
+        .resolve_binding(&task.binding)
+        .context(WorkerStep("provider_binding"))?;
     ensure!(
         resolved.binding == task.binding,
         "task provider settings changed; create a new task"
@@ -931,7 +1001,9 @@ async fn work(dir: &Path) -> Result<()> {
         )));
     }
     let plugins = Arc::new(plugins);
-    let mut engine = crate::build_engine(&config, &resolved, plugins.clone()).await?;
+    let mut engine = crate::build_engine(&config, &resolved, plugins.clone())
+        .await
+        .context(WorkerStep("provider_or_sandbox"))?;
     let mut system_prompt = crate::context::build_system_prompt_for_model(
         &resolved.binding.model,
         Some(&plugins),
@@ -991,10 +1063,18 @@ async fn work(dir: &Path) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
-    let baseline = task
-        .acceptance
-        .as_ref()
-        .and_then(|_| crate::checkpoint::PendingCheckpoint::capture().ok());
+    let baseline = if let Some(stage) = &task.objective {
+        Some(
+            stage
+                .snapshot(&task)
+                .context(WorkerStep("artifact_identity"))?,
+        )
+    } else {
+        task.acceptance
+            .as_ref()
+            .and_then(|_| crate::checkpoint::PendingCheckpoint::capture().ok())
+    };
+    let turn_started = Instant::now();
     let mut next = prompt.clone();
     let mut attempts = Vec::new();
     let mut evidence = json!({"status":"not_run"});
@@ -1017,6 +1097,12 @@ async fn work(dir: &Path) -> Result<()> {
             || cancel.is_cancelled()
             || !verification::ready(&engine)
         {
+            break outcome;
+        }
+        if let Some(stage) = &task.objective {
+            evidence = stage
+                .verify(&task, dir, &input.id, &mut engine, &cancel)
+                .await?;
             break outcome;
         }
         let (record, repair) = verification::run(
@@ -1071,17 +1157,36 @@ async fn work(dir: &Path) -> Result<()> {
     };
     value["task_report"] = handoff.clone();
     value["input_id"] = json!(input.id);
-    if task.acceptance.is_some() {
+    if task.objective.is_some() {
+        value["duration_ms"] = json!(turn_started.elapsed().as_millis());
+        value["provider_calls"] = json!(engine.cost.rounds);
+    }
+    if let Some(stage) = task
+        .objective
+        .as_ref()
+        .filter(|_| task.acceptance.is_none())
+    {
+        if let Some((content_id, mut diff)) = baseline.and_then(|b| b.candidate(&stage.files).ok())
+        {
+            crate::secrets::current().scrub(&mut diff);
+            value["candidate"] = json!({"content_id":content_id,"diff":diff});
+        }
+    } else if task.acceptance.is_some() {
         if cancel.is_cancelled() {
             evidence["status"] = json!("cancelled");
         }
         evidence["attempts"] = json!(attempts);
         evidence["input_id"] = json!(input.id);
-        evidence["diff"] = json!(baseline.and_then(|b| b.finish().ok()).map(|c| c.diff()));
+        if task.objective.is_none() {
+            evidence["diff"] = json!(baseline.and_then(|b| b.finish().ok()).map(|c| c.diff()));
+        }
         value["verification"] = evidence;
     }
     write_json(&dir.join(format!("result-{}.json", input.id)), &value)?;
     write_json(&dir.join("result.json"), &value)?;
+    if task.objective.is_some() {
+        write_json(&dir.join("result-id.json"), &objective::digest(&value))?;
+    }
     write_json(&dir.join("report.json"), &handoff)?;
     event(
         dir,

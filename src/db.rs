@@ -246,8 +246,18 @@ impl Db {
         name: Option<&str>,
         project: Option<&str>,
     ) -> Result<()> {
+        self.create_bound_session_at(id, binding, name, project, &std::env::current_dir()?)
+    }
+
+    pub(crate) fn create_bound_session_at(
+        &self,
+        id: &str,
+        binding: &ModelBinding,
+        name: Option<&str>,
+        project: Option<&str>,
+        cwd: &std::path::Path,
+    ) -> Result<()> {
         let binding_json = serde_json::to_string(binding)?;
-        let cwd = std::env::current_dir()?;
         let default_project = cwd
             .file_name()
             .and_then(|name| name.to_str())

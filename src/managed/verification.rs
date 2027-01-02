@@ -6,13 +6,13 @@ use crate::tools::task_report::State;
 mod discovery;
 pub(crate) use discovery::discover;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
     pub criteria: Vec<String>,
     pub checks: Vec<String>,
     #[serde(default)]
-    repairs: u8,
+    pub(super) repairs: u8,
 }
 
 impl Plan {
@@ -22,6 +22,11 @@ impl Plan {
         File::open(path)?.take(16385).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 16384, "Acceptance file exceeds 16 KiB");
         let plan: Self = toml::from_str(std::str::from_utf8(&bytes)?)?;
+        plan.validate()?;
+        Ok(plan)
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        let plan = self;
         ensure!(
             (1..=8).contains(&plan.checks.len())
                 && (1..=16).contains(&plan.criteria.len())
@@ -35,7 +40,7 @@ impl Plan {
                 .all(|s| !s.trim().is_empty() && !s.contains('\0') && s.len() <= 2048),
             "Each criterion and command must contain 1–2048 bytes"
         );
-        Ok(plan)
+        Ok(())
     }
 }
 
@@ -48,6 +53,11 @@ pub fn current(cwd: &Path, mut evidence: Value) -> Value {
         }
     }
     evidence
+}
+
+pub(super) fn output_digest(output: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(output.as_bytes()))
 }
 
 pub async fn run(
@@ -115,8 +125,8 @@ pub async fn run(
         };
         let artifact = format!("check-{input_id}-{attempt}-{index}.json");
         write_json(&dir.join(&artifact), &output)?;
-        records
-            .push(json!({"command":command,"status":state,"exit_code":code,"artifact":artifact}));
+        records.push(json!({"command":command,"status":state,"exit_code":code,
+            "artifact":artifact,"output_sha256":output_digest(&output)}));
         event(
             dir,
             "check_finished",

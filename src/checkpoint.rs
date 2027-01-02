@@ -55,14 +55,35 @@ impl PendingCheckpoint {
         Ok(Self { root, before })
     }
 
+    /// Materialize only the bounded checkpoint, never repository metadata or links.
+    pub(crate) fn export_files(&self, dest: &Path) -> Result<()> {
+        for (path, state) in &self.before {
+            anyhow::ensure!(matches!(state, FileState::File { .. }) &&
+                path.components().all(|part| matches!(part, std::path::Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))),
+                "Objectives require regular files and safe relative paths");
+            restore_path(&dest.join(path), state)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn content_id(&self) -> String {
+        self.digest(false)
+    }
+
     pub(crate) fn fingerprint(&self) -> String {
+        self.digest(true)
+    }
+
+    fn digest(&self, include_root: bool) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         let mut field = |bytes: &[u8]| {
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         };
-        field(self.root.as_os_str().as_encoded_bytes());
+        if include_root {
+            field(self.root.as_os_str().as_encoded_bytes());
+        }
         for (path, state) in &self.before {
             field(path.as_os_str().as_encoded_bytes());
             match state {
@@ -92,6 +113,55 @@ impl PendingCheckpoint {
         let mut paths: BTreeSet<PathBuf> = self.before.keys().cloned().collect();
         paths.extend(git_paths(&self.root)?);
         let after = snapshot_paths(&self.root, paths)?;
+        Ok(self.changes_to(&after))
+    }
+
+    /// Copies have no Git metadata. Inspect every regular file, including
+    /// files matching ignore rules. Never walk through links.
+    pub(crate) fn artifact(root: &Path) -> Result<Self> {
+        anyhow::ensure!(root.symlink_metadata()?.is_dir(), "Invalid artifact root");
+        let mut paths = BTreeSet::new();
+        for item in walkdir::WalkDir::new(root).min_depth(1) {
+            let item = item?;
+            if item.file_type().is_dir() {
+                continue;
+            }
+            anyhow::ensure!(item.file_type().is_file(), "Unsupported artifact entry");
+            paths.insert(item.path().strip_prefix(root)?.to_owned());
+            anyhow::ensure!(paths.len() <= MAX_FILES, "Artifact file limit exceeded");
+        }
+        let before = snapshot_paths(root, paths)?;
+        Ok(Self {
+            root: root.into(),
+            before,
+        })
+    }
+
+    pub(crate) fn contains_files(&self, files: &[String]) -> bool {
+        files.iter().all(|file| {
+            matches!(
+                self.before.get(Path::new(file)),
+                Some(FileState::File { .. })
+            )
+        })
+    }
+
+    pub(crate) fn candidate(self, files: &[String]) -> Result<(String, String)> {
+        let after = Self::artifact(&self.root)?;
+        let change = self.changes_to(&after.before);
+        anyhow::ensure!(
+            !change.changes.is_empty()
+                && after.contains_files(files)
+                && change
+                    .changes
+                    .keys()
+                    .all(|p| files.iter().any(|f| p == Path::new(f))),
+            "No change or invalid scope"
+        );
+        Ok((after.content_id(), change.diff()))
+    }
+
+    fn changes_to(self, after: &BTreeMap<PathBuf, FileState>) -> TurnCheckpoint {
         let mut changes = BTreeMap::new();
 
         for path in self.before.keys().chain(after.keys()) {
@@ -105,11 +175,11 @@ impl PendingCheckpoint {
             }
         }
 
-        Ok(TurnCheckpoint {
+        TurnCheckpoint {
             root: self.root,
             changes,
             restored: BTreeSet::new(),
-        })
+        }
     }
 }
 
